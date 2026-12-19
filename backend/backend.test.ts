@@ -2,8 +2,14 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
-import { createMindoraApp } from './app.ts';
-import { convertPlaceholdersToPg, MindoraDatabase } from './db.ts';
+import { createMindoraApp, normalizeVercelApiUrl } from './app.ts';
+import {
+  convertPlaceholdersToPg,
+  DatabaseConfigurationError,
+  MindoraDatabase,
+  resolvePostgresConnectionString,
+  resolveProjectRoot,
+} from './db.ts';
 
 interface StartedServer {
   baseUrl: string;
@@ -799,5 +805,76 @@ test('promoting a goal memory to an intention persists linkedIntentionId in data
     assert.equal(stored?.linkedIntentionId, intBody.intention.id);
   } finally {
     await srv.close();
+  }
+});
+
+test('serverless helpers: resolveProjectRoot, normalizeVercelApiUrl, and Postgres env resolution', () => {
+  const root = resolveProjectRoot();
+  assert.ok(typeof root === 'string' && root.length > 0);
+
+  assert.equal(normalizeVercelApiUrl('/api/auth/login'), '/api/auth/login');
+  assert.equal(normalizeVercelApiUrl('/api?__mindora_path=auth/login'), '/api/auth/login');
+  assert.equal(
+    normalizeVercelApiUrl('/api/index?__mindora_path=auth/register&remember=1'),
+    '/api/auth/register?remember=1'
+  );
+  assert.equal(
+    normalizeVercelApiUrl('/api/memories?__mindora_path=memories&category=goal&q=test'),
+    '/api/memories?category=goal&q=test'
+  );
+  assert.equal(normalizeVercelApiUrl('/api'), '/api');
+
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevPgUrl = process.env.POSTGRES_URL;
+  try {
+    process.env.DATABASE_URL = 'MY_PLACEHOLDER_VALUE';
+    process.env.POSTGRES_URL = 'postgresql://user:pass@db.example:5432/mindora?sslmode=require';
+    assert.equal(
+      resolvePostgresConnectionString(),
+      'postgresql://user:pass@db.example:5432/mindora?sslmode=require'
+    );
+  } finally {
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
+    if (prevPgUrl === undefined) delete process.env.POSTGRES_URL;
+    else process.env.POSTGRES_URL = prevPgUrl;
+  }
+});
+
+test('database failure degrades gracefully on /api/health (503) and surfaces clear 503 on auth instead of module crash', async () => {
+  // Invalid postgresql connection string must NOT throw synchronously or crash process in constructor
+  const brokenDb = new MindoraDatabase({ connectionString: 'invalid-pg-url' });
+  const app = createMindoraApp(brokenDb);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const apiRoot = await fetch(`${baseUrl}/api`);
+    assert.equal(apiRoot.status, 200);
+    const rootJson = (await apiRoot.json()) as { ok: boolean; service: string };
+    assert.equal(rootJson.ok, true);
+    assert.equal(rootJson.service, 'mindora-api');
+
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 503);
+    const healthJson = (await healthRes.json()) as { ok: boolean; error?: string };
+    assert.equal(healthJson.ok, false);
+    assert.ok(healthJson.error && healthJson.error.includes('postgresql://'));
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identity: 'clara@mindora.app', password: 'Password123!' }),
+    });
+    assert.equal(loginRes.status, 503);
+    const loginJson = (await loginRes.json()) as { error: string };
+    assert.ok(loginJson.error.includes('postgresql://'));
+    assert.ok(new DatabaseConfigurationError('test').statusCode === 503);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await brokenDb.close();
   }
 });

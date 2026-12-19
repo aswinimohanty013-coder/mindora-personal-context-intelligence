@@ -21,7 +21,7 @@ import type {
   MemoryRecord,
 } from '../frontend/types/mindora.ts';
 import { isGeminiConfigured, runGroundedContextQuery } from './aiService.ts';
-import { MindoraDatabase } from './db.ts';
+import { DatabaseConfigurationError, MindoraDatabase } from './db.ts';
 import {
   generatePasskeyChallenge,
   parseAuthData,
@@ -124,6 +124,46 @@ function asyncHandler(
     Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
   };
 }
+
+/**
+ * Restores rewritten Vercel API paths (passed via ?__mindora_path=...) when a
+ * serverless rewrite forwards `/api/(.*)` to `/api` without retaining the subpath.
+ */
+export function normalizeVercelApiUrl(rawUrl: string | undefined): string {
+  const input = rawUrl || '/';
+  try {
+    const parsed = new URL(input, 'http://localhost');
+    const rewrittenPath = parsed.searchParams.get('__mindora_path');
+    if (rewrittenPath !== null) {
+      parsed.searchParams.delete('__mindora_path');
+      const qs = parsed.searchParams.toString();
+      if (
+        parsed.pathname === '/api' ||
+        parsed.pathname === '/api/' ||
+        parsed.pathname === '/api/index' ||
+        parsed.pathname === '/'
+      ) {
+        const cleaned = rewrittenPath.replace(/^\/+/, '');
+        return `/api${cleaned ? `/${cleaned}` : ''}${qs ? `?${qs}` : ''}`;
+      }
+      return `${parsed.pathname}${qs ? `?${qs}` : ''}`;
+    }
+    return input;
+  } catch {
+    return input;
+  }
+}
+
+const PG_UNAVAILABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  '28P01',
+  '28000',
+  '3D000',
+  '57P03',
+]);
 
 function isUniqueConstraintError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -274,6 +314,11 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
   app.use(
     '/api',
     asyncHandler(async (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
+      if (req.path === '/health' || req.path === '/' || req.path === '') {
+        next();
+        return;
+      }
+
       await database.ready();
 
       const cookies = parseCookies(req.headers.cookie);
@@ -326,7 +371,15 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
     next();
   };
 
-  // --- Health ---
+  // --- Health & API Index ---
+  app.get('/api', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      service: 'mindora-api',
+      health: '/api/health',
+    });
+  });
+
   app.get(
     '/api/health',
     asyncHandler(async (_req: Request, res: Response) => {
@@ -334,8 +387,10 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
       res.status(dbHealth.ok ? 200 : 503).json({
         ok: dbHealth.ok,
         db: dbHealth.engine,
+        persistent: dbHealth.persistent,
         aiConfigured: isGeminiConfigured(),
         timestamp: new Date().toISOString(),
+        ...(dbHealth.error ? { error: dbHealth.error } : {}),
       });
     })
   );
@@ -1620,6 +1675,20 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (process.env.NODE_ENV !== 'test') {
       console.error('[Mindora API Error]', err);
+    }
+    if (err instanceof DatabaseConfigurationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    const errCode =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : '';
+    if (PG_UNAVAILABLE_CODES.has(errCode)) {
+      res.status(503).json({
+        error: 'Database service is unavailable. Verify DATABASE_URL and try again.',
+      });
+      return;
     }
     res.status(500).json({ error: 'An unexpected server error occurred.' });
   });

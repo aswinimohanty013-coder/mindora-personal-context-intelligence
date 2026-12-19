@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { Pool } from 'pg';
 import {
@@ -22,7 +23,83 @@ export interface MindoraDatabaseOptions {
   connectionString?: string;
 }
 
-const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
+/**
+ * Resolves the workspace root safely across native ESM, CommonJS bundles (such as Vercel),
+ * older Node runtimes without import.meta.dirname, and compiled tsx execution.
+ */
+export function resolveProjectRoot(): string {
+  try {
+    if (typeof import.meta !== 'undefined') {
+      const meta = import.meta as { dirname?: string; url?: string };
+      if (typeof meta.dirname === 'string' && meta.dirname) {
+        return path.resolve(meta.dirname, '..');
+      }
+      if (typeof meta.url === 'string' && meta.url) {
+        return path.resolve(path.dirname(fileURLToPath(meta.url)), '..');
+      }
+    }
+  } catch {
+    // Fall through to CommonJS / cwd resolution
+  }
+  if (typeof __dirname === 'string' && __dirname) {
+    return path.resolve(__dirname, '..');
+  }
+  return process.cwd();
+}
+
+const PROJECT_ROOT = resolveProjectRoot();
+
+export class DatabaseConfigurationError extends Error {
+  public readonly statusCode = 503;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'DatabaseConfigurationError';
+  }
+}
+
+function isServerlessEnvironment(): boolean {
+  return (
+    process.env.VERCEL === '1' ||
+    Boolean(
+      process.env.VERCEL_URL ||
+        process.env.VERCEL_ENV ||
+        process.env.AWS_LAMBDA_FUNCTION_NAME
+    )
+  );
+}
+
+const PG_ENV_CANDIDATES = [
+  'DATABASE_URL',
+  'POSTGRES_URL',
+  'POSTGRES_PRISMA_URL',
+  'POSTGRES_URL_NON_POOLING',
+  'DATABASE_URL_UNPOOLED',
+  'NEON_DATABASE_URL',
+  'SUPABASE_DB_URL',
+] as const;
+
+export function resolvePostgresConnectionString(options?: MindoraDatabaseOptions): string | undefined {
+  const explicit = options?.connectionString?.trim();
+  if (explicit) {
+    if (/^MY_/i.test(explicit)) return undefined;
+    return explicit;
+  }
+
+  for (const key of PG_ENV_CANDIDATES) {
+    const raw = process.env[key]?.trim();
+    if (!raw || /^MY_/i.test(raw) || /^YOUR_/i.test(raw)) continue;
+    return raw;
+  }
+
+  return undefined;
+}
+
+function sanitizeDbErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Database error');
+  // Redact any embedded credentials in postgres://user:pass@host URIs
+  return raw.replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, 'postgresql://[redacted]@').slice(0, 240);
+}
 
 /**
  * Converts positional `?` SQLite parameters into PostgreSQL `$1, $2, ...` placeholders
@@ -221,11 +298,14 @@ export class MindoraDatabase implements DbExecutor {
   public readonly driver: DatabaseDriver;
   private readonly sqliteTargetPath: string | null = null;
   private readonly pgConnectionString: string | null = null;
+  private readonly isPersistent: boolean;
 
   private sqliteDb: DatabaseSync | null = null;
   private pgPool: Pool | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private lastInitError: string | null = null;
   private sqliteTxQueue: Promise<void> = Promise.resolve();
-  private readonly initPromise: Promise<void>;
   private closed = false;
 
   constructor(options?: string | MindoraDatabaseOptions) {
@@ -236,45 +316,59 @@ export class MindoraDatabase implements DbExecutor {
       ) {
         this.driver = 'postgres';
         this.pgConnectionString = options;
+        this.isPersistent = true;
       } else {
         this.driver = 'sqlite';
         this.sqliteTargetPath = options;
+        this.isPersistent = options !== ':memory:' && !isServerlessEnvironment();
       }
     } else {
-      const conn = options?.connectionString?.trim() || process.env.DATABASE_URL?.trim();
+      const conn = options?.dbPath ? undefined : resolvePostgresConnectionString(options);
       if (conn && !options?.dbPath) {
         this.driver = 'postgres';
         this.pgConnectionString = conn;
+        this.isPersistent = true;
       } else {
         this.driver = 'sqlite';
-        const defaultPath =
-          process.env.VERCEL === '1'
-            ? '/tmp/mindora.db'
-            : path.resolve(PROJECT_ROOT, 'data/mindora.db');
+        const serverless = isServerlessEnvironment();
+        const defaultPath = serverless
+          ? '/tmp/mindora.db'
+          : path.resolve(PROJECT_ROOT, 'data/mindora.db');
         this.sqliteTargetPath =
           options?.dbPath?.trim() || process.env.MINDORA_DB_PATH?.trim() || defaultPath;
+        this.isPersistent = this.sqliteTargetPath !== ':memory:' && !serverless;
       }
     }
-
-    this.initPromise = this.initialize();
   }
 
   private async initialize(): Promise<void> {
+    if (this.initialized) return;
     if (this.driver === 'postgres') {
       await this.initializePostgres();
     } else {
       await this.initializeSqlite();
     }
+    this.initialized = true;
+    this.lastInitError = null;
   }
 
   private async initializePostgres(): Promise<void> {
-    const pgConfig = resolvePgPoolConfig(this.pgConnectionString!);
+    const rawConn = this.pgConnectionString || '';
+    if (!/^postgres(?:ql)?:\/\//i.test(rawConn)) {
+      throw new DatabaseConfigurationError(
+        'Configured DATABASE_URL / POSTGRES_URL must start with postgresql:// or postgres://.'
+      );
+    }
+
+    const pgConfig = resolvePgPoolConfig(rawConn);
     const pool = new Pool({
       connectionString: pgConfig.connectionString,
       ssl: pgConfig.ssl,
-      max: Number(process.env.PG_POOL_MAX || (process.env.VERCEL === '1' ? 3 : 10)),
+      max: Number(process.env.PG_POOL_MAX || (isServerlessEnvironment() ? 3 : 10)),
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
+      connectionTimeoutMillis: Number(
+        process.env.PG_CONNECT_TIMEOUT_MS || (isServerlessEnvironment() ? 8000 : 10000)
+      ),
     });
 
     pool.on('error', (err) => {
@@ -283,16 +377,31 @@ export class MindoraDatabase implements DbExecutor {
       }
     });
 
-    this.pgPool = pool;
-    const client = await pool.connect();
     try {
-      await client.query(buildSchemaSql(false));
-    } finally {
-      client.release();
+      const client = await pool.connect();
+      try {
+        await client.query(buildSchemaSql(false));
+      } finally {
+        client.release();
+      }
+      this.pgPool = pool;
+    } catch (err) {
+      this.pgPool = null;
+      await pool.end().catch(() => {});
+      throw err;
     }
   }
 
   private async initializeSqlite(): Promise<void> {
+    let DatabaseSyncCtor: typeof DatabaseSync;
+    try {
+      ({ DatabaseSync: DatabaseSyncCtor } = await import('node:sqlite'));
+    } catch {
+      throw new DatabaseConfigurationError(
+        'PostgreSQL DATABASE_URL (or POSTGRES_URL) is not configured, and built-in node:sqlite is unavailable in this Node.js runtime. Set DATABASE_URL in environment variables or run on Node.js 22.x.'
+      );
+    }
+
     const target = this.sqliteTargetPath!;
     if (target !== ':memory:') {
       const resolved = path.isAbsolute(target) ? target : path.resolve(PROJECT_ROOT, target);
@@ -307,8 +416,7 @@ export class MindoraDatabase implements DbExecutor {
         ? target
         : path.resolve(PROJECT_ROOT, target);
 
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(resolvedTarget, {
+    const db = new DatabaseSyncCtor(resolvedTarget, {
       timeout: 5000,
       enableForeignKeyConstraints: true,
     });
@@ -324,22 +432,48 @@ export class MindoraDatabase implements DbExecutor {
   }
 
   public async ready(): Promise<void> {
+    if (this.closed) {
+      throw new Error('Database has been closed.');
+    }
+    if (this.initialized) return;
+
+    if (!this.initPromise) {
+      this.initPromise = this.initialize().catch((err) => {
+        this.initialized = false;
+        this.initPromise = null;
+        this.lastInitError = sanitizeDbErrorMessage(err);
+        throw err;
+      });
+    }
+
     await this.initPromise;
   }
 
-  public async healthCheck(): Promise<{ ok: boolean; engine: string }> {
+  public async healthCheck(): Promise<{
+    ok: boolean;
+    engine: string;
+    persistent: boolean;
+    error?: string;
+  }> {
+    const engine = this.driver === 'postgres' ? 'postgres' : 'sqlite-wal';
     try {
       await this.ready();
       if (this.driver === 'postgres') {
         await this.pgPool!.query('SELECT 1');
-        return { ok: true, engine: 'postgres' };
+      } else {
+        this.sqliteDb!.prepare('SELECT 1').get();
       }
-      this.sqliteDb!.prepare('SELECT 1').get();
-      return { ok: true, engine: 'sqlite-wal' };
-    } catch {
+      return {
+        ok: true,
+        engine,
+        persistent: this.isPersistent,
+      };
+    } catch (err) {
       return {
         ok: false,
-        engine: this.driver === 'postgres' ? 'postgres' : 'sqlite-wal',
+        engine,
+        persistent: this.isPersistent,
+        error: this.lastInitError || sanitizeDbErrorMessage(err),
       };
     }
   }
@@ -561,10 +695,12 @@ export class MindoraDatabase implements DbExecutor {
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    try {
-      await this.initPromise;
-    } catch {
-      // Ignore initialization errors on close
+    if (this.initPromise) {
+      try {
+        await this.initPromise;
+      } catch {
+        // Ignore initialization errors on close
+      }
     }
     if (this.pgPool) {
       await this.pgPool.end();

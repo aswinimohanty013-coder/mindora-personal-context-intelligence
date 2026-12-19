@@ -106,14 +106,26 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
   const parallaxBgRef = useRef<HTMLDivElement>(null);
   const parallaxCardRef = useRef<HTMLDivElement>(null);
   const rightPanelRef = useRef<HTMLDivElement>(null);
+  const wasOpenRef = useRef(false);
+  const prevUserIdRef = useRef<string | null>(currentUser?.id ?? null);
 
   useEffect(() => {
-    if (!isOpen) return;
-    setErrorMsg(null);
-    setInfoMsg(null);
-    setPassword('');
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
 
-    if (currentUser) {
+    if (!isOpen) return;
+
+    const nextUserId = currentUser?.id ?? null;
+    const switchedAccount = nextUserId !== null && nextUserId !== prevUserIdRef.current;
+    prevUserIdRef.current = nextUserId;
+
+    if (justOpened || switchedAccount) {
+      setErrorMsg(null);
+      setInfoMsg(null);
+      setPassword('');
+    }
+
+    if (nextUserId) {
       void mindoraApi.getPasskeys().then((res) => {
         if (res.ok && res.data) {
           setEnrolledPasskeys(res.data.passkeys);
@@ -122,7 +134,10 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
     } else {
       setEnrolledPasskeys([]);
     }
+  }, [isOpen, currentUser?.id]);
 
+  useEffect(() => {
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -131,7 +146,7 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, currentUser, onClose]);
+  }, [isOpen, onClose]);
 
   // GSAP 3D mouse parallax + WAAPI staggered entrance when opened
   useEffect(() => {

@@ -89,14 +89,27 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<ApiR
 
     if (!res.ok) {
       const apiError = typeof parsed?.error === 'string' ? parsed.error : '';
-      const fallbackError =
-        res.status === 404 && !apiError
-          ? 'Backend API endpoint not found (404). Make sure the Mindora server is running and serving /api routes.'
-          : `Request failed with status ${res.status}.`;
+      let fallbackError = `Request failed with status ${res.status}.`;
+      if (res.status === 404 && !apiError) {
+        fallbackError =
+          'Backend API endpoint not found (404). Make sure the Mindora server is running and serving /api routes.';
+      } else if (res.status >= 500 && !apiError) {
+        fallbackError =
+          'Backend service is unavailable. Please verify the API deployment and database connection, then try again.';
+      }
       return {
         ok: false,
         status: res.status,
         error: apiError || fallbackError,
+      };
+    }
+
+    if (res.status !== 204 && text && !parsed) {
+      return {
+        ok: false,
+        status: res.status,
+        error:
+          'Backend API returned an unexpected non-JSON response. Ensure /api routes reach the Mindora backend.',
       };
     }
 
@@ -140,10 +153,14 @@ function bufferToBase64Url(buf: ArrayBuffer | Uint8Array): string {
 
 export const mindoraApi = {
   getHealth() {
-    return requestJson<{ ok: boolean; db: string; aiConfigured: boolean; timestamp: string }>(
-      '/api/health',
-      { method: 'GET' }
-    );
+    return requestJson<{
+      ok: boolean;
+      db: string;
+      persistent?: boolean;
+      aiConfigured: boolean;
+      timestamp: string;
+      error?: string;
+    }>('/api/health', { method: 'GET' });
   },
 
   getSessionMe() {

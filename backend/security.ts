@@ -88,12 +88,12 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
 }
 
 export function getRequestHostname(req: Request): string {
+  const rawForwarded = Array.isArray(req.headers['x-forwarded-host'])
+    ? req.headers['x-forwarded-host'][0]
+    : req.headers['x-forwarded-host'];
   const requestHostHeader =
-    typeof req.headers['x-forwarded-host'] === 'string'
-      ? req.headers['x-forwarded-host'].split(',')[0].trim()
-      : typeof req.headers.host === 'string'
-        ? req.headers.host
-        : '';
+    (typeof rawForwarded === 'string' && rawForwarded.split(',')[0].trim()) ||
+    (typeof req.headers.host === 'string' ? req.headers.host.trim() : '');
   return requestHostHeader.split(':')[0].toLowerCase();
 }
 
@@ -123,7 +123,7 @@ function isSameOriginOrLoopback(originUrl: URL, req: Request): boolean {
   const originHost = originUrl.hostname.toLowerCase();
   const requestHostname = getRequestHostname(req);
   if (!requestHostname) return true;
-  const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1';
+  const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1' || h === '::1';
   return originHost === requestHostname || (isLoopback(originHost) && isLoopback(requestHostname));
 }
 
@@ -239,8 +239,12 @@ export function requestMetricsMiddleware(
   const originalEnd = res.end.bind(res);
   res.end = ((...args: Parameters<Response['end']>) => {
     const elapsedMs = Math.max(0, Number(process.hrtime.bigint() - startNs) / 1_000_000);
-    if (!res.headersSent) {
-      res.setHeader('X-Response-Time', `${elapsedMs.toFixed(1)}ms`);
+    try {
+      if (!res.headersSent && typeof res.setHeader === 'function') {
+        res.setHeader('X-Response-Time', `${elapsedMs.toFixed(1)}ms`);
+      }
+    } catch {
+      // Ignore header mutation errors if response stream was already finalized
     }
     return originalEnd(...args);
   }) as Response['end'];

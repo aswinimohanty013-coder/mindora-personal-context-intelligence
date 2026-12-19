@@ -3,9 +3,9 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
 import { createMindoraApp } from './app.ts';
-import { getSharedDatabase } from './db.ts';
+import { getSharedDatabase, resolveProjectRoot } from './db.ts';
 
-const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
+const PROJECT_ROOT = resolveProjectRoot();
 
 // Load local secrets cleanly if present
 dotenv.config({ path: path.resolve(PROJECT_ROOT, '.env.local') });
