@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, ShieldCheck } from 'lucide-react';
 import { PRIVACY_PROMISES } from '../../data/mindoraBlueprint';
+import { mindoraApi } from '../../lib/apiClient';
 import { validateWaitlistEmail } from '../../lib/contextEngine';
 
 const WAITLIST_KEY = 'mindora_waitlist_submission_v1';
@@ -54,12 +55,14 @@ export function PrivacyAndAccessSection() {
       return;
     }
     setError('');
+    const trimmedEmail = email.trim();
     setSubmitted({
-      email: email.trim(),
+      email: trimmedEmail,
       primaryUse,
       submittedAt: new Date().toISOString().slice(0, 10),
     });
     setEmail('');
+    void mindoraApi.submitWaitlist(trimmedEmail, primaryUse);
   };
 
   return (

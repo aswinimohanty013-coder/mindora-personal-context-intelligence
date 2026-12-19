@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
+import type { GroundedAiResponse } from '../../../server/aiService';
 import {
   Check,
   Download,
@@ -17,6 +18,7 @@ import {
   INITIAL_INTENTIONS,
   INITIAL_MEMORIES,
 } from '../../data/mindoraBlueprint';
+import { mindoraApi } from '../../lib/apiClient';
 import {
   computeWeeklyReview,
   createUniqueId,
@@ -46,6 +48,7 @@ interface InteractiveWorkbenchProps {
   setIntentions: Dispatch<SetStateAction<IntentionRecord[]>>;
   checkIns: CheckInEntry[];
   setCheckIns: Dispatch<SetStateAction<CheckInEntry[]>>;
+  isAuthenticated?: boolean;
 }
 
 const WORKBENCH_TABS: Array<{ id: WorkbenchTab; label: string }> = [
@@ -106,6 +109,7 @@ export function InteractiveWorkbench({
   setIntentions,
   checkIns,
   setCheckIns,
+  isAuthenticated = false,
 }: InteractiveWorkbenchProps) {
   // Capture form state
   const [captureText, setCaptureText] = useState('');
@@ -120,6 +124,9 @@ export function InteractiveWorkbench({
   const [aiQuestion, setAiQuestion] = useState(SUGGESTED_QUESTIONS[0]);
   const [submittedAiQuestion, setSubmittedAiQuestion] = useState(SUGGESTED_QUESTIONS[0]);
   const [aiError, setAiError] = useState('');
+  const [remoteAiResult, setRemoteAiResult] = useState<GroundedAiResponse | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const aiRequestSeqRef = useRef(0);
 
   // Intention check-in & new intention state
   const [selectedIntentionId, setSelectedIntentionId] = useState(
@@ -147,10 +154,30 @@ export function InteractiveWorkbench({
     return intentions[0]?.id ?? '';
   }, [intentions, selectedIntentionId]);
 
-  const aiResult = useMemo(
+  const baselineAiResult = useMemo(
     () => queryContextualAI(submittedAiQuestion, memories, intentions),
     [submittedAiQuestion, memories, intentions]
   );
+
+  const aiResult =
+    remoteAiResult && remoteAiResult.question === submittedAiQuestion
+      ? remoteAiResult
+      : baselineAiResult;
+
+  const triggerRemoteAiQuery = async (questionText: string) => {
+    const seq = ++aiRequestSeqRef.current;
+    setAiLoading(true);
+    try {
+      const res = await mindoraApi.queryAi(questionText, memories, intentions);
+      if (res.ok && res.data && seq === aiRequestSeqRef.current) {
+        setRemoteAiResult(res.data);
+      }
+    } finally {
+      if (seq === aiRequestSeqRef.current) {
+        setAiLoading(false);
+      }
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -230,18 +257,30 @@ export function InteractiveWorkbench({
       setCaptureError('Please enter at least 5 characters so Mindora can extract context.');
       return;
     }
+    const content = captureText.trim();
+    const category = captureCategory;
     setCaptureError('');
     setDictationNotice('');
     const today = new Date().toISOString().slice(0, 10);
     const created = extractStructuredCapture(
-      captureText,
-      captureCategory,
+      content,
+      category,
       intentions,
       today
     );
     setMemories((prev) => [created, ...prev]);
     setLastCaptured(created);
     setCaptureText('');
+
+    if (isAuthenticated) {
+      void mindoraApi.createMemory(content, category).then((res) => {
+        if (res.ok && res.data?.memory) {
+          const srvMem = res.data.memory;
+          setMemories((prev) => prev.map((m) => (m.id === created.id ? srvMem : m)));
+          setLastCaptured((prev) => (prev?.id === created.id ? srvMem : prev));
+        }
+      });
+    }
   };
 
   const handlePromoteGoalToIntention = (mem: MemoryRecord) => {
@@ -264,21 +303,37 @@ export function InteractiveWorkbench({
     );
     setSelectedIntentionId(newIntention.id);
     onTabChange('intentions');
+
+    if (isAuthenticated) {
+      void mindoraApi.createIntention(mem.content, 'Next 30 days').then((res) => {
+        if (res.ok && res.data?.intention) {
+          const srvInt = res.data.intention;
+          setIntentions((prev) => prev.map((i) => (i.id === newIntention.id ? srvInt : i)));
+          setMemories((prev) =>
+            prev.map((m) => (m.id === mem.id ? { ...m, linkedIntentionId: srvInt.id } : m))
+          );
+          setSelectedIntentionId(srvInt.id);
+        }
+      });
+    }
   };
 
   const handleAskAI = (e: React.FormEvent) => {
     e.preventDefault();
-    if (aiQuestion.trim().length < 3) {
+    const trimmedQ = aiQuestion.trim();
+    if (trimmedQ.length < 3) {
       setAiError('Enter a question to query your saved memories.');
       return;
     }
     setAiError('');
-    setSubmittedAiQuestion(aiQuestion.trim());
+    setSubmittedAiQuestion(trimmedQ);
+    void triggerRemoteAiQuery(trimmedQ);
   };
 
   const handleAddCheckIn = (e: React.FormEvent) => {
     e.preventDefault();
-    if (checkInNote.trim().length < 4) {
+    const trimmedNote = checkInNote.trim();
+    if (trimmedNote.length < 4) {
       setCheckInError('Write a brief note describing what actually happened.');
       return;
     }
@@ -289,12 +344,12 @@ export function InteractiveWorkbench({
       return;
     }
 
-    const tension = detectContradiction(target, checkInNote);
+    const tension = detectContradiction(target, trimmedNote);
     const today = new Date().toISOString().slice(0, 10);
     const newEntry: CheckInEntry = {
       id: createUniqueId('chk'),
       intentionId: target.id,
-      note: checkInNote.trim(),
+      note: trimmedNote,
       date: today,
       outcomeType: tension.outcomeType,
     };
@@ -306,7 +361,7 @@ export function InteractiveWorkbench({
           ? {
               ...item,
               status: tension.suggestedStatus,
-              whatActuallyHappened: checkInNote.trim(),
+              whatActuallyHappened: trimmedNote,
               whatChanged: tension.summary,
             }
           : item
@@ -314,20 +369,34 @@ export function InteractiveWorkbench({
     );
     setCheckInNotice(tension.summary);
     setCheckInNote('');
+
+    if (isAuthenticated) {
+      void mindoraApi.createCheckIn(target.id, trimmedNote).then((res) => {
+        if (res.ok && res.data) {
+          const { checkIn: srvChk, updatedIntention: srvInt } = res.data;
+          setCheckIns((prev) => prev.map((c) => (c.id === newEntry.id ? srvChk : c)));
+          setIntentions((prev) =>
+            prev.map((item) => (item.id === target.id ? srvInt : item))
+          );
+        }
+      });
+    }
   };
 
   const handleCreateIntention = (e: React.FormEvent) => {
     e.preventDefault();
-    if (newIntentionTitle.trim().length < 5) {
+    const trimmedTitle = newIntentionTitle.trim();
+    if (trimmedTitle.length < 5) {
       setNewIntentionError('Enter at least 5 characters for your intention.');
       return;
     }
+    const targetWindow = newIntentionWindow.trim() || 'Ongoing';
     setNewIntentionError('');
     const today = new Date().toISOString().slice(0, 10);
     const created: IntentionRecord = {
       id: createUniqueId('int'),
-      title: newIntentionTitle.trim(),
-      targetWindow: newIntentionWindow.trim() || 'Ongoing',
+      title: trimmedTitle,
+      targetWindow,
       createdAt: today,
       status: 'active',
       whatActuallyHappened: 'Intention declared; awaiting first progress check-in.',
@@ -338,12 +407,25 @@ export function InteractiveWorkbench({
     setNewIntentionTitle('');
     setNewIntentionWindow('Next 30 days');
     setShowNewIntention(false);
+
+    if (isAuthenticated) {
+      void mindoraApi.createIntention(trimmedTitle, targetWindow).then((res) => {
+        if (res.ok && res.data?.intention) {
+          const srvInt = res.data.intention;
+          setIntentions((prev) => prev.map((i) => (i.id === created.id ? srvInt : i)));
+          setSelectedIntentionId(srvInt.id);
+        }
+      });
+    }
   };
 
   const handleUpdateIntentionStatus = (id: string, status: IntentionStatus) => {
     setIntentions((prev) =>
       prev.map((item) => (item.id === id ? { ...item, status } : item))
     );
+    if (isAuthenticated) {
+      void mindoraApi.updateIntentionStatus(id, status);
+    }
   };
 
   const handleSaveMemoryEdit = (id: string) => {
@@ -379,6 +461,10 @@ export function InteractiveWorkbench({
       );
     }
     setEditingMemoryId(null);
+
+    if (isAuthenticated) {
+      void mindoraApi.updateMemory(id, trimmed);
+    }
   };
 
   const handleDeleteMemory = (id: string) => {
@@ -387,6 +473,9 @@ export function InteractiveWorkbench({
     if (editingMemoryId === id) {
       setEditingMemoryId(null);
       setEditMemoryError('');
+    }
+    if (isAuthenticated) {
+      void mindoraApi.deleteMemory(id);
     }
   };
 
@@ -413,6 +502,7 @@ export function InteractiveWorkbench({
     setLastCaptured(null);
     setAiQuestion(SUGGESTED_QUESTIONS[0]);
     setSubmittedAiQuestion(SUGGESTED_QUESTIONS[0]);
+    setRemoteAiResult(null);
     setAiError('');
     setSelectedIntentionId(INITIAL_INTENTIONS[0]?.id ?? '');
     setCheckInNote('');
@@ -427,6 +517,16 @@ export function InteractiveWorkbench({
     setEditMemoryDraft('');
     setEditMemoryError('');
     clearWorkbenchState();
+
+    if (isAuthenticated) {
+      void mindoraApi.resetWorkspace().then((res) => {
+        if (res.ok && res.data) {
+          setMemories(res.data.memories);
+          setIntentions(res.data.intentions);
+          setCheckIns(res.data.checkIns);
+        }
+      });
+    }
   };
 
   return (
@@ -679,6 +779,7 @@ export function InteractiveWorkbench({
                           setAiQuestion(q);
                           setSubmittedAiQuestion(q);
                           setAiError('');
+                          void triggerRemoteAiQuery(q);
                         }}
                         className={`rounded-full border px-3.5 py-1.5 text-xs transition-colors ${
                           submittedAiQuestion === q
@@ -729,7 +830,7 @@ export function InteractiveWorkbench({
                         Grounded Response
                       </span>
                       <span className="font-mono text-xs text-[#2A1C12]/65">
-                        {aiResult.confidenceNote}
+                        {aiLoading ? 'Synthesizing grounded response…' : aiResult.confidenceNote}
                       </span>
                     </div>
 

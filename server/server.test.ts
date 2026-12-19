@@ -293,9 +293,14 @@ test('CRUD workspace persistence, atomic check-in updates, cross-user isolation,
       headers: { Cookie: cookieA },
     });
     assert.equal(reviewRes.status, 200);
-    const review = (await reviewRes.json()) as { intentionsHeldCount: number; memoriesCapturedCount: number };
-    assert.ok(review.intentionsHeldCount >= 1);
-    assert.equal(review.memoriesCapturedCount, 2);
+    const review = (await reviewRes.json()) as {
+      unfinishedIntentions: unknown[];
+      changingPriorities: string[];
+      decisionsToReview: unknown[];
+    };
+    assert.ok(review.unfinishedIntentions.length >= 1);
+    assert.ok(review.changingPriorities.length >= 1);
+    assert.equal(review.decisionsToReview.length, 1);
 
     const exportRes = await fetch(`${srv.baseUrl}/api/workspace/export`, {
       headers: { Cookie: cookieA },
@@ -315,13 +320,15 @@ test('CRUD workspace persistence, atomic check-in updates, cross-user isolation,
     });
     assert.equal(aiRes.status, 200);
     const aiJson = (await aiRes.json()) as {
-      answer: string;
+      inferredObservation: string;
+      rememberedFacts: string[];
       citations: Array<{ id: string }>;
       provider: string;
     };
-    assert.ok(aiJson.answer.length > 0);
+    assert.ok(aiJson.inferredObservation.length > 0);
+    assert.ok(aiJson.rememberedFacts.length > 0);
     assert.ok(aiJson.citations.some((c) => c.id === createdMem.memory.id));
-    assert.ok(['local-context-engine', 'gemini'].includes(aiJson.provider));
+    assert.ok(['local-context-engine', 'gemini-2.5-flash'].includes(aiJson.provider));
 
     // Delete memory
     const delMem = await fetch(`${srv.baseUrl}/api/memories/${createdMem.memory.id}`, {

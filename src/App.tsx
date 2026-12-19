@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AerisDiveExperience } from './components/aeris/AerisDiveExperience';
+import { LoginModalPage } from './components/auth/LoginModalPage';
 import { ContextLedgerDrawer, LedgerPinItem } from './components/hero/ContextLedgerDrawer';
 import { HallViewMode, HeroSection } from './components/hero/HeroSection';
 import { MemoryInspectionModal } from './components/hero/MemoryInspectionModal';
@@ -10,6 +11,12 @@ import { ContextLoopSection } from './components/sections/ContextLoopSection';
 import { FeaturesFanSection } from './components/sections/FeaturesFanSection';
 import { PrivacyAndAccessSection } from './components/sections/PrivacyAndAccessSection';
 import { MemoryFolio } from './data/memoryHall';
+import {
+  AuthUser,
+  mindoraApi,
+  SerializedLedgerPin,
+  ServerWorkspacePayload,
+} from './lib/apiClient';
 import { extractStructuredCapture } from './lib/contextEngine';
 import { buildDynamicHallFolios, buildHouseExpansionState } from './lib/houseGrowth';
 import { loadInitialWorkbenchState, saveWorkbenchState } from './lib/workbenchStorage';
@@ -24,6 +31,9 @@ import {
 export default function App() {
   const [activeWorkbenchTab, setActiveWorkbenchTab] =
     useState<WorkbenchTab>('capture');
+
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const initialData = useMemo(() => loadInitialWorkbenchState(), []);
   const [memories, setMemories] = useState<MemoryRecord[]>(initialData.memories);
@@ -49,8 +59,17 @@ export default function App() {
       const today = new Date().toISOString().slice(0, 10);
       const created = extractStructuredCapture(content, category, intentions, today);
       setMemories((prev) => [created, ...prev]);
+
+      if (currentUser) {
+        void mindoraApi.createMemory(content, category).then((res) => {
+          if (res.ok && res.data?.memory) {
+            const srvMem = res.data.memory;
+            setMemories((prev) => prev.map((m) => (m.id === created.id ? srvMem : m)));
+          }
+        });
+      }
     },
-    [intentions]
+    [intentions, currentUser]
   );
 
   const [inspectedFolio, setInspectedFolio] = useState<MemoryFolio | null>(null);
@@ -70,6 +89,110 @@ export default function App() {
       quantity: 1,
     },
   ]);
+
+  const serializeLedger = useCallback(
+    (items: LedgerPinItem[]): SerializedLedgerPin[] =>
+      items.map((item, idx) => ({
+        id: `pin-${idx + 1}-${item.folio.id}`,
+        folioId: item.folio.id,
+        lens: item.lens,
+        horizon: item.horizon,
+        frameStyle: item.frameStyle,
+        quantity: item.quantity,
+      })),
+    []
+  );
+
+  const lastSyncedLedgerRef = useRef<string>(
+    JSON.stringify([
+      {
+        folioId: dynamicFolios[0]?.id,
+        lens: 'Remembered Facts',
+        horizon: '30 Days',
+        frameStyle: 'Brass Mat',
+        quantity: 1,
+      },
+    ])
+  );
+
+  const applyWorkspacePayload = useCallback(
+    (ws: ServerWorkspacePayload) => {
+      setMemories(ws.memories);
+      setIntentions(ws.intentions);
+      setCheckIns(ws.checkIns);
+
+      if (ws.ledgerPins && ws.ledgerPins.length > 0) {
+        const rebuiltFolios = buildDynamicHallFolios(
+          ws.memories,
+          ws.intentions,
+          ws.checkIns
+        );
+        const mappedPins: LedgerPinItem[] = ws.ledgerPins
+          .map((pin) => {
+            const foundFolio =
+              rebuiltFolios.find((f) => f.id === pin.folioId) ?? rebuiltFolios[0];
+            if (!foundFolio) return null;
+            return {
+              folio: foundFolio,
+              lens: pin.lens,
+              horizon: pin.horizon,
+              frameStyle: pin.frameStyle,
+              quantity: pin.quantity,
+            };
+          })
+          .filter((item): item is LedgerPinItem => item !== null);
+
+        if (mappedPins.length > 0) {
+          lastSyncedLedgerRef.current = JSON.stringify(
+            mappedPins.map((p) => ({
+              folioId: p.folio.id,
+              lens: p.lens,
+              horizon: p.horizon,
+              frameStyle: p.frameStyle,
+              quantity: p.quantity,
+            }))
+          );
+          setLedgerItems(mappedPins);
+        }
+      }
+    },
+    []
+  );
+
+  // Restore active backend session cookie on boot (gracefully skips in static mode)
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const me = await mindoraApi.getSessionMe();
+      if (cancelled || !me.ok || !me.data?.authenticated || !me.data.user) {
+        return;
+      }
+      setCurrentUser(me.data.user);
+      const ws = await mindoraApi.getWorkspace();
+      if (!cancelled && ws.ok && ws.data) {
+        applyWorkspacePayload(ws.data);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyWorkspacePayload]);
+
+  // Persist curated ledger pin changes to SQLite when authenticated
+  useEffect(() => {
+    if (!currentUser) return;
+    const comparable = ledgerItems.map((p) => ({
+      folioId: p.folio.id,
+      lens: p.lens,
+      horizon: p.horizon,
+      frameStyle: p.frameStyle,
+      quantity: p.quantity,
+    }));
+    const serialized = JSON.stringify(comparable);
+    if (serialized === lastSyncedLedgerRef.current) return;
+    lastSyncedLedgerRef.current = serialized;
+    void mindoraApi.saveLedger(serializeLedger(ledgerItems));
+  }, [currentUser, ledgerItems, serializeLedger]);
 
   const triggerBadgePop = useCallback(() => {
     setBadgePopping(true);
@@ -184,12 +307,14 @@ export default function App() {
         ledgerCount={totalLedgerCount}
         badgePopping={badgePopping}
         forceLightNav={listViewOpen}
+        currentUser={currentUser}
         onReturnToHall={() => {
           setHallModeRequest('hall');
           setInspectedFolio(null);
           setAerisFullscreen(false);
         }}
         onOpenLedger={() => setLedgerOpen(true)}
+        onOpenAuth={() => setAuthModalOpen(true)}
         onSelectFolio={(f) => setInspectedFolio(f)}
         onJumpWorkbench={handleJumpWorkbench}
       />
@@ -228,6 +353,7 @@ export default function App() {
           setIntentions={setIntentions}
           checkIns={checkIns}
           setCheckIns={setCheckIns}
+          isAuthenticated={Boolean(currentUser)}
         />
         <PrivacyAndAccessSection />
       </main>
@@ -275,6 +401,21 @@ export default function App() {
           onJumpWorkbench={handleJumpWorkbench}
         />
       )}
+
+      <LoginModalPage
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        currentUser={currentUser}
+        guestWorkspace={{ memories, intentions, checkIns }}
+        litRoomsCount={houseExpansion.litRooms}
+        stageName={houseExpansion.stageName}
+        onAuthSuccess={(user, workspace) => {
+          setCurrentUser(user);
+          applyWorkspacePayload(workspace);
+        }}
+        onUserUpdated={(user) => setCurrentUser(user)}
+        onSignedOut={() => setCurrentUser(null)}
+      />
     </div>
   );
 }

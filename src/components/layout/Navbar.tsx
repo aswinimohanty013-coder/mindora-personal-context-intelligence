@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bookmark, Search, X } from 'lucide-react';
+import { Bookmark, KeyRound, Search, X } from 'lucide-react';
 import { MemoryFolio } from '../../data/memoryHall';
+import type { AuthUser } from '../../lib/apiClient';
 import { WorkbenchTab } from '../../types/mindora';
 
 const NAV_LINKS = [
@@ -35,8 +36,10 @@ interface NavbarProps {
   ledgerCount: number;
   badgePopping: boolean;
   forceLightNav?: boolean;
+  currentUser?: AuthUser | null;
   onReturnToHall?: () => void;
   onOpenLedger: () => void;
+  onOpenAuth?: () => void;
   onSelectFolio: (folio: MemoryFolio) => void;
   onJumpWorkbench: (tab: WorkbenchTab) => void;
 }
@@ -46,8 +49,10 @@ export function Navbar({
   ledgerCount,
   badgePopping,
   forceLightNav = false,
+  currentUser = null,
   onReturnToHall,
   onOpenLedger,
+  onOpenAuth,
   onSelectFolio,
   onJumpWorkbench,
 }: NavbarProps) {
@@ -179,6 +184,34 @@ export function Navbar({
               </kbd>
             </button>
 
+            {/* Keylight / Mindora Account Sign-In */}
+            {onOpenAuth && (
+              <button
+                type="button"
+                onClick={onOpenAuth}
+                aria-label={currentUser ? `Manage account (${currentUser.name})` : 'Sign in to Mindora'}
+                className={`inline-flex h-[38px] items-center gap-2 rounded-full border px-3.5 text-xs font-medium transition-colors cursor-pointer ${
+                  scrolled || forceLightNav
+                    ? 'border-[#5A3418]/28 bg-[#F4E9CF] text-[#5A3418] hover:border-[#5A3418]'
+                    : 'border-[#FBF4E2]/40 bg-[#FBF4E2]/92 text-[#2A1C12] hover:bg-[#FBF4E2]'
+                }`}
+              >
+                {currentUser ? (
+                  <>
+                    <span className="h-2 w-2 rounded-full bg-emerald-600" aria-hidden="true" />
+                    <span className="max-w-[96px] truncate">
+                      {currentUser.name.split(' ')[0] || 'Vault'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="h-3.5 w-3.5 text-[#5A3418]" />
+                    <span className="hidden sm:inline">Sign in</span>
+                  </>
+                )}
+              </button>
+            )}
+
             {/* Maison Levain Box / Context Ledger Pill */}
             <button
               type="button"
@@ -264,6 +297,19 @@ export function Navbar({
             <Search className="h-4 w-4" />
             <span>Search Context Folios</span>
           </button>
+          {onOpenAuth && (
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenAuth();
+              }}
+              className="btn-atelier btn-atelier-cream !h-12 !w-full !max-w-xs !text-[15px]"
+            >
+              <KeyRound className="h-4 w-4" />
+              <span>{currentUser ? `Vault · ${currentUser.name}` : 'Sign in / Create Space'}</span>
+            </button>
+          )}
         </nav>
       </div>
 

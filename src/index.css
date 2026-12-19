@@ -416,3 +416,101 @@
 .aeris-line-enter-delay {
   animation: aeris-line-in 0.8s cubic-bezier(0.77, 0, 0.18, 1) 0.06s both;
 }
+
+/* ============================================================================
+   Cinematic 3D Sign-In Stage (Keylight + Wanderful Liquid Glass + NEURAL CTA)
+   Scoped cleanly with .keylight-* / .liquid-glass / .neural-cta classes.
+   ============================================================================ */
+.font-sora {
+  font-family: 'Sora', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+.liquid-glass {
+  background: rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 12px 32px -12px rgba(6, 10, 24, 0.45);
+}
+
+.neural-cta {
+  position: relative;
+  border-radius: 10px;
+  color: #f9fafb;
+  background:
+    radial-gradient(120% 130% at 88% 110%, rgba(255, 160, 72, 0.34) 0%, transparent 58%),
+    radial-gradient(120% 140% at 10% 0%, rgba(92, 124, 255, 0.32) 0%, transparent 62%),
+    linear-gradient(180deg, rgba(16, 20, 36, 0.94), rgba(8, 10, 22, 0.98));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 14px 30px -12px rgba(10, 14, 34, 0.65);
+  transition: transform 0.2s cubic-bezier(0.2, 0.7, 0.2, 1), filter 0.2s ease, box-shadow 0.2s ease;
+}
+
+.neural-cta:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 18px 36px -12px rgba(59, 79, 216, 0.45);
+}
+
+@keyframes keylight-bloom {
+  from {
+    opacity: 0.35;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes keylight-drift {
+  from {
+    opacity: 0.45;
+    transform: translate3d(-6%, 2%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(6%, -3%, 0);
+  }
+}
+
+@keyframes keylight-reel {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+.keylight-bloom {
+  animation: keylight-bloom 5.5s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate;
+}
+
+.keylight-drift {
+  animation: keylight-drift 9s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate;
+}
+
+.keylight-reel-track {
+  display: flex;
+  width: max-content;
+  animation: keylight-reel 42s linear infinite;
+  will-change: transform;
+}
+
+.keylight-reel:hover .keylight-reel-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .keylight-bloom,
+  .keylight-drift,
+  .keylight-reel-track {
+    animation: none;
+  }
+}
