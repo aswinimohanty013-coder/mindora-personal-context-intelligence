@@ -1,0 +1,17 @@
+{
+  "name": "Mindora — Personal Context Intelligence",
+  "short_name": "Mindora",
+  "description": "Understand your life. Think ahead. Make better decisions.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F4E9CF",
+  "theme_color": "#F4E9CF",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

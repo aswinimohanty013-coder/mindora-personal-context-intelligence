@@ -1,0 +1,6 @@
+{
+  "name": "Mindora — Personal Context Intelligence",
+  "description": "Understand your life. Think ahead. Make better decisions. Product blueprint and interactive preview for Mindora 0.1.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
