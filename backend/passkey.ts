@@ -3,13 +3,26 @@ import type { Request } from 'express';
 
 export function resolveRpIdAndOrigin(req: Request): { rpId: string; origin: string } {
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : 'localhost:3000';
-  const rpId = hostHeader.split(':')[0] || 'localhost';
+  const forwardedHost =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+  const hostHeader =
+    forwardedHost || (typeof req.headers.host === 'string' ? req.headers.host : 'localhost:3000');
 
   if (originHeader) {
-    return { rpId, origin: originHeader };
+    try {
+      const parsedOrigin = new URL(originHeader);
+      return {
+        rpId: parsedOrigin.hostname || hostHeader.split(':')[0] || 'localhost',
+        origin: parsedOrigin.origin,
+      };
+    } catch {
+      // Fall through to host-derived origin
+    }
   }
 
+  const rpId = hostHeader.split(':')[0] || 'localhost';
   const proto =
     typeof req.headers['x-forwarded-proto'] === 'string'
       ? req.headers['x-forwarded-proto'].split(',')[0].trim()

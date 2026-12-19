@@ -55,9 +55,23 @@ export interface ApiResult<T> {
   error?: string;
 }
 
+function getConfiguredApiBase(): string {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  const raw = env?.VITE_API_BASE_URL || env?.VITE_API_URL || '';
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function buildApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const base = getConfiguredApiBase();
+  return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
 async function requestJson<T>(url: string, init: RequestInit = {}): Promise<ApiResult<T>> {
+  const targetUrl = buildApiUrl(url);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(targetUrl, {
       ...init,
       credentials: 'include',
       headers: {
@@ -74,12 +88,15 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<ApiR
     }
 
     if (!res.ok) {
+      const apiError = typeof parsed?.error === 'string' ? parsed.error : '';
+      const fallbackError =
+        res.status === 404 && !apiError
+          ? 'Backend API endpoint not found (404). Make sure the Mindora server is running and serving /api routes.'
+          : `Request failed with status ${res.status}.`;
       return {
         ok: false,
         status: res.status,
-        error:
-          (typeof parsed?.error === 'string' && parsed.error) ||
-          `Request failed with status ${res.status}.`,
+        error: apiError || fallbackError,
       };
     }
 
@@ -244,10 +261,11 @@ export const mindoraApi = {
     });
   },
 
-  updateMemory(id: string, content: string) {
+  updateMemory(id: string, update: string | { content?: string; linkedIntentionId?: string | null }) {
+    const body = typeof update === 'string' ? { content: update } : update;
     return requestJson<{ memory: MemoryRecord }>(`/api/memories/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(body),
     });
   },
 
@@ -258,10 +276,10 @@ export const mindoraApi = {
     );
   },
 
-  createIntention(title: string, targetWindow: string) {
+  createIntention(title: string, targetWindow: string, linkedMemoryId?: string) {
     return requestJson<{ intention: IntentionRecord }>('/api/intentions', {
       method: 'POST',
-      body: JSON.stringify({ title, targetWindow }),
+      body: JSON.stringify({ title, targetWindow, linkedMemoryId }),
     });
   },
 

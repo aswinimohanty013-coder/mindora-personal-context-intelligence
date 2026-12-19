@@ -87,6 +87,56 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return out;
 }
 
+export function getRequestHostname(req: Request): string {
+  const requestHostHeader =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : typeof req.headers.host === 'string'
+        ? req.headers.host
+        : '';
+  return requestHostHeader.split(':')[0].toLowerCase();
+}
+
+export function getConfiguredAllowedOrigins(): Set<string> {
+  const rawList = [
+    process.env.ALLOWED_ORIGINS || '',
+    process.env.FRONTEND_URL || '',
+    process.env.APP_URL || '',
+  ]
+    .join(',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== 'MY_APP_URL');
+
+  const origins = new Set<string>();
+  for (const entry of rawList) {
+    try {
+      origins.add(new URL(entry).origin);
+    } catch {
+      // Ignore malformed origin config
+    }
+  }
+  return origins;
+}
+
+function isSameOriginOrLoopback(originUrl: URL, req: Request): boolean {
+  const originHost = originUrl.hostname.toLowerCase();
+  const requestHostname = getRequestHostname(req);
+  if (!requestHostname) return true;
+  const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1';
+  return originHost === requestHostname || (isLoopback(originHost) && isLoopback(requestHostname));
+}
+
+export function isAllowedOrigin(originHeader: string, req: Request): boolean {
+  try {
+    const parsed = new URL(originHeader);
+    if (isSameOriginOrLoopback(parsed, req)) return true;
+    return getConfiguredAllowedOrigins().has(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
 export function isSecureRequest(req: Request): boolean {
   if (req.secure) return true;
   const proto = req.headers['x-forwarded-proto'];
@@ -96,6 +146,19 @@ export function isSecureRequest(req: Request): boolean {
   return false;
 }
 
+function shouldUseCrossSiteCookie(req: Request): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader || typeof originHeader !== 'string' || !isSecureRequest(req)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(originHeader);
+    return !isSameOriginOrLoopback(parsed, req) && getConfiguredAllowedOrigins().has(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
 export function setSessionCookie(
   req: Request,
   res: Response,
@@ -103,34 +166,56 @@ export function setSessionCookie(
   rememberMe: boolean
 ): void {
   const maxAgeSec = rememberMe ? 30 * 24 * 60 * 60 : 24 * 60 * 60;
+  const crossSite = shouldUseCrossSiteCookie(req);
   const flags = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    crossSite ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSec}`,
   ];
-  if (isSecureRequest(req) || process.env.NODE_ENV === 'production') {
-    // Only enforce Secure when request is HTTPS (localhost HTTP dev stays functional)
-    if (isSecureRequest(req)) {
-      flags.push('Secure');
-    }
+  if (isSecureRequest(req) || crossSite) {
+    flags.push('Secure');
   }
   res.setHeader('Set-Cookie', flags.join('; '));
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
+  const crossSite = shouldUseCrossSiteCookie(req);
   const flags = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    crossSite ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ];
-  if (isSecureRequest(req)) {
+  if (isSecureRequest(req) || crossSite) {
     flags.push('Secure');
   }
   res.setHeader('Set-Cookie', flags.join('; '));
+}
+
+export function corsMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const originHeader = req.headers.origin;
+  if (originHeader && typeof originHeader === 'string' && isAllowedOrigin(originHeader, req)) {
+    try {
+      const origin = new URL(originHeader).origin;
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    } catch {
+      // Ignore invalid origin
+    }
+  }
+
+  if (req.method.toUpperCase() === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  next();
 }
 
 export function securityHeadersMiddleware(
@@ -178,21 +263,8 @@ export function csrfOriginCheckMiddleware(
     return;
   }
   try {
-    const originHost = new URL(originHeader).hostname.toLowerCase();
-    const requestHostHeader =
-      typeof req.headers['x-forwarded-host'] === 'string'
-        ? req.headers['x-forwarded-host'].split(',')[0].trim()
-        : typeof req.headers.host === 'string'
-          ? req.headers.host
-          : '';
-    const requestHostname = requestHostHeader.split(':')[0].toLowerCase();
-
-    const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1';
-    if (
-      requestHostname &&
-      originHost !== requestHostname &&
-      !(isLoopback(originHost) && isLoopback(requestHostname))
-    ) {
+    const parsed = new URL(originHeader);
+    if (!isSameOriginOrLoopback(parsed, req) && !getConfiguredAllowedOrigins().has(parsed.origin)) {
       res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
       return;
     }

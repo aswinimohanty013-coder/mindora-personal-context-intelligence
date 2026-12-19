@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import {
   computeWeeklyReview,
   createUniqueId,
@@ -31,6 +31,7 @@ import {
 } from './passkey.ts';
 import {
   clearSessionCookie,
+  corsMiddleware,
   csrfOriginCheckMiddleware,
   generateOpaqueToken,
   hashPassword,
@@ -86,7 +87,7 @@ interface DbMemoryRow {
   created_at: string;
   entities_json: string;
   linked_intention_id: string | null;
-  corrected_by_user: number;
+  corrected_by_user: number | string;
 }
 
 interface DbIntentionRow {
@@ -113,7 +114,26 @@ interface DbLedgerPinRow {
   lens: string;
   horizon: string;
   frame_style: string;
-  quantity: number;
+  quantity: number | string;
+}
+
+function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void>
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  const message = (err as { message?: unknown }).message;
+  if (code === '23505' || code === 'SQLITE_CONSTRAINT_UNIQUE') return true;
+  if (typeof message === 'string' && /unique constraint|duplicate key/i.test(message)) {
+    return true;
+  }
+  return false;
 }
 
 function mapMemoryRow(row: DbMemoryRow): MemoryRecord {
@@ -130,7 +150,7 @@ function mapMemoryRow(row: DbMemoryRow): MemoryRecord {
     createdAt: row.created_at,
     entities,
     linkedIntentionId: row.linked_intention_id ?? undefined,
-    correctedByUser: row.corrected_by_user === 1,
+    correctedByUser: Number(row.corrected_by_user) === 1,
   };
 }
 
@@ -156,34 +176,29 @@ function mapCheckInRow(row: DbCheckInRow): CheckInEntry {
   };
 }
 
-function readUserWorkspace(database: MindoraDatabase, userId: string) {
-  const memRows = database.db
-    .prepare(
+async function readUserWorkspace(database: MindoraDatabase, userId: string) {
+  const [memRows, intRows, chkRows, pinRows] = await Promise.all([
+    database.queryAll<DbMemoryRow>(
       `SELECT id, content, category, created_at, entities_json, linked_intention_id, corrected_by_user
-       FROM memories WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`
-    )
-    .all(userId) as unknown as DbMemoryRow[];
-
-  const intRows = database.db
-    .prepare(
+       FROM memories WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`,
+      [userId]
+    ),
+    database.queryAll<DbIntentionRow>(
       `SELECT id, title, target_window, created_at, status, what_actually_happened, what_changed
-       FROM intentions WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`
-    )
-    .all(userId) as unknown as DbIntentionRow[];
-
-  const chkRows = database.db
-    .prepare(
+       FROM intentions WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`,
+      [userId]
+    ),
+    database.queryAll<DbCheckInRow>(
       `SELECT id, intention_id, note, date, outcome_type
-       FROM check_ins WHERE user_id = ? ORDER BY created_at DESC, date DESC`
-    )
-    .all(userId) as unknown as DbCheckInRow[];
-
-  const pinRows = database.db
-    .prepare(
+       FROM check_ins WHERE user_id = ? ORDER BY created_at DESC, date DESC`,
+      [userId]
+    ),
+    database.queryAll<DbLedgerPinRow>(
       `SELECT id, folio_id, lens, horizon, frame_style, quantity
-       FROM ledger_pins WHERE user_id = ? ORDER BY created_at DESC`
-    )
-    .all(userId) as unknown as DbLedgerPinRow[];
+       FROM ledger_pins WHERE user_id = ? ORDER BY created_at DESC`,
+      [userId]
+    ),
+  ]);
 
   const memories = memRows.map(mapMemoryRow);
   const intentions = intRows.map(mapIntentionRow);
@@ -194,8 +209,10 @@ function readUserWorkspace(database: MindoraDatabase, userId: string) {
     lens: p.lens,
     horizon: p.horizon,
     frameStyle: p.frame_style,
-    quantity: p.quantity,
+    quantity: Number(p.quantity || 1),
   }));
+
+  const expansion = buildHouseExpansionState(memories, intentions, checkIns);
 
   return {
     memories,
@@ -204,27 +221,22 @@ function readUserWorkspace(database: MindoraDatabase, userId: string) {
     ledgerPins,
     houseExpansion: {
       totalRecords: memories.length + intentions.length + checkIns.length,
-      ...(() => {
-        const s = buildHouseExpansionState(memories, intentions, checkIns);
-        return {
-          userAddedCount: s.userAddedCount,
-          litRooms: s.litRooms,
-          wingLevel: s.wingLevel,
-          stageName: s.stageName,
-          growthFraction: s.growthFraction,
-        };
-      })(),
+      userAddedCount: expansion.userAddedCount,
+      litRooms: expansion.litRooms,
+      wingLevel: expansion.wingLevel,
+      stageName: expansion.stageName,
+      growthFraction: expansion.growthFraction,
     },
   };
 }
 
-function createSessionForUser(
+async function createSessionForUser(
   database: MindoraDatabase,
   userId: string,
   rememberMe: boolean,
   req: Request,
   res: Response
-): string {
+): Promise<string> {
   const rawToken = generateOpaqueToken(32);
   const tokenHash = hashSessionToken(rawToken);
   const now = new Date();
@@ -232,12 +244,11 @@ function createSessionForUser(
   const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
   const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 200) : '';
 
-  database.db
-    .prepare(
-      `INSERT INTO sessions (id, user_id, remember_me, user_agent, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(tokenHash, userId, rememberMe ? 1 : 0, ua, expiresAt, now.toISOString());
+  await database.execute(
+    `INSERT INTO sessions (id, user_id, remember_me, user_agent, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [tokenHash, userId, rememberMe ? 1 : 0, ua, expiresAt, now.toISOString()]
+  );
 
   setSessionCookie(req, res, rawToken, rememberMe);
   return tokenHash;
@@ -249,7 +260,8 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
 
   app.use(requestMetricsMiddleware);
   app.use(securityHeadersMiddleware);
-  app.use(csrfOriginCheckMiddleware);
+  app.use('/api', corsMiddleware);
+  app.use('/api', csrfOriginCheckMiddleware);
   app.use(express.json({ limit: '512kb' }));
 
   const authLimiter = new SlidingWindowRateLimiter(15 * 60 * 1000, 30);
@@ -258,44 +270,49 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
 
   app.use('/api', apiLimiter.middleware());
 
-  // Attach authenticated user if a valid session cookie exists
-  app.use('/api', (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
-    const cookies = parseCookies(req.headers.cookie);
-    const rawSid = cookies[SESSION_COOKIE_NAME];
-    if (!rawSid) return next();
+  // Ensure DB schema is initialized and attach authenticated user if a valid session cookie exists
+  app.use(
+    '/api',
+    asyncHandler(async (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
+      await database.ready();
 
-    const tokenHash = hashSessionToken(rawSid);
-    const nowIso = new Date().toISOString();
-    const row = database.db
-      .prepare(
+      const cookies = parseCookies(req.headers.cookie);
+      const rawSid = cookies[SESSION_COOKIE_NAME];
+      if (!rawSid) {
+        next();
+        return;
+      }
+
+      const tokenHash = hashSessionToken(rawSid);
+      const nowIso = new Date().toISOString();
+      const row = await database.queryOne<{
+        id: string;
+        email: string;
+        name: string;
+        created_at: string;
+        passkey_count: number | string;
+      }>(
         `SELECT u.id, u.email, u.name, u.created_at,
                 (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
          FROM sessions s
          JOIN users u ON u.id = s.user_id
-         WHERE s.id = ? AND s.expires_at > ?`
-      )
-      .get(tokenHash, nowIso) as
-      | {
-          id: string;
-          email: string;
-          name: string;
-          created_at: string;
-          passkey_count: number;
-        }
-      | undefined;
+         WHERE s.id = ? AND s.expires_at > ?`,
+        [tokenHash, nowIso]
+      );
 
-    if (row) {
-      req.user = {
-        id: row.id,
-        email: row.email,
-        name: row.name,
-        createdAt: row.created_at,
-        passkeyCount: Number(row.passkey_count || 0),
-      };
-      req.sessionHash = tokenHash;
-    }
-    next();
-  });
+      if (row) {
+        req.user = {
+          id: row.id,
+          email: row.email,
+          name: row.name,
+          createdAt: row.created_at,
+          passkeyCount: Number(row.passkey_count || 0),
+        };
+        req.sessionHash = tokenHash;
+      }
+      next();
+    })
+  );
 
   const requireAuth = (
     req: AuthenticatedRequest,
@@ -310,18 +327,24 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
   };
 
   // --- Health ---
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      db: 'sqlite-wal',
-      aiConfigured: isGeminiConfigured(),
-      timestamp: new Date().toISOString(),
-    });
-  });
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const dbHealth = await database.healthCheck();
+      res.status(dbHealth.ok ? 200 : 503).json({
+        ok: dbHealth.ok,
+        db: dbHealth.engine,
+        aiConfigured: isGeminiConfigured(),
+        timestamp: new Date().toISOString(),
+      });
+    })
+  );
 
   // --- Auth: Register ---
-  app.post('/api/auth/register', authLimiter.middleware(), async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    try {
+  app.post(
+    '/api/auth/register',
+    authLimiter.middleware(),
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const emailCheck = validateEmailInput(req.body?.email);
       if (!emailCheck.ok) {
         res.status(400).json({ error: emailCheck.error });
@@ -341,9 +364,10 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         return;
       }
 
-      const existing = database.db
-        .prepare('SELECT id FROM users WHERE email = ?')
-        .get(emailCheck.value);
+      const existing = await database.queryOne<{ id: string }>(
+        'SELECT id FROM users WHERE email = ?',
+        [emailCheck.value]
+      );
       if (existing) {
         res.status(409).json({ error: 'An account with this email already exists.' });
         return;
@@ -354,14 +378,21 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
       const nowIso = new Date().toISOString();
       const remember = Boolean(req.body?.remember);
 
-      database.transaction(() => {
-        database.db
-          .prepare(
+      try {
+        await database.transaction(async (tx) => {
+          await tx.execute(
             `INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)`
-          )
-          .run(userId, emailCheck.value, nameCheck.value, passwordHash, nowIso, nowIso);
-      });
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [userId, emailCheck.value, nameCheck.value, passwordHash, nowIso, nowIso]
+          );
+        });
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          res.status(409).json({ error: 'An account with this email already exists.' });
+          return;
+        }
+        throw err;
+      }
 
       // New accounts start cleanly empty so thought boxes open empty;
       // optionally import guestWorkspace or explicit seedSamples only when requested.
@@ -370,12 +401,12 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         guestSeed.ok &&
         (guestSeed.value.memories.length > 0 || guestSeed.value.intentions.length > 0)
       ) {
-        syncIntoUser(database, userId, guestSeed.value);
+        await syncIntoUser(database, userId, guestSeed.value);
       } else if (req.body?.seedSamples === true) {
-        database.seedDefaultWorkspace(userId);
+        await database.seedDefaultWorkspace(userId);
       }
 
-      createSessionForUser(database, userId, remember, req, res);
+      await createSessionForUser(database, userId, remember, req, res);
 
       res.status(201).json({
         user: {
@@ -385,16 +416,16 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           createdAt: nowIso,
           passkeyCount: 0,
         },
-        workspace: readUserWorkspace(database, userId),
+        workspace: await readUserWorkspace(database, userId),
       });
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
   // --- Auth: Login ---
-  app.post('/api/auth/login', authLimiter.middleware(), async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    try {
+  app.post(
+    '/api/auth/login',
+    authLimiter.middleware(),
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const emailCheck = validateEmailInput(req.body?.identity ?? req.body?.email);
       if (!emailCheck.ok) {
         res.status(400).json({ error: emailCheck.error });
@@ -405,12 +436,11 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         return;
       }
 
-      const userRow = database.db
-        .prepare(
-          `SELECT id, email, name, password_hash, created_at
-           FROM users WHERE email = ?`
-        )
-        .get(emailCheck.value) as DbUserRow | undefined;
+      const userRow = await database.queryOne<DbUserRow>(
+        `SELECT id, email, name, password_hash, created_at
+         FROM users WHERE email = ?`,
+        [emailCheck.value]
+      );
 
       if (!userRow || !(await verifyPassword(req.body.password, userRow.password_hash))) {
         res.status(401).json({ error: 'Invalid email or password.' });
@@ -418,15 +448,16 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
       }
 
       if (req.sessionHash) {
-        database.db.prepare('DELETE FROM sessions WHERE id = ?').run(req.sessionHash);
+        await database.execute('DELETE FROM sessions WHERE id = ?', [req.sessionHash]);
       }
 
       const remember = Boolean(req.body?.remember);
-      createSessionForUser(database, userRow.id, remember, req, res);
+      await createSessionForUser(database, userRow.id, remember, req, res);
 
-      const passkeyRow = database.db
-        .prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
-        .get(userRow.id) as { cnt: number };
+      const passkeyRow = await database.queryOne<{ cnt: number | string }>(
+        'SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?',
+        [userRow.id]
+      );
 
       res.json({
         user: {
@@ -436,21 +467,22 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           createdAt: userRow.created_at,
           passkeyCount: Number(passkeyRow?.cnt || 0),
         },
-        workspace: readUserWorkspace(database, userRow.id),
+        workspace: await readUserWorkspace(database, userRow.id),
       });
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
   // --- Auth: Logout ---
-  app.post('/api/auth/logout', (req: AuthenticatedRequest, res: Response) => {
-    if (req.sessionHash) {
-      database.db.prepare('DELETE FROM sessions WHERE id = ?').run(req.sessionHash);
-    }
-    clearSessionCookie(req, res);
-    res.json({ ok: true });
-  });
+  app.post(
+    '/api/auth/logout',
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      if (req.sessionHash) {
+        await database.execute('DELETE FROM sessions WHERE id = ?', [req.sessionHash]);
+      }
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    })
+  );
 
   // --- Auth: Me ---
   app.get('/api/auth/me', (req: AuthenticatedRequest, res: Response) => {
@@ -462,17 +494,21 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
   });
 
   // --- Auth: Profile & Password Update ---
-  app.patch('/api/auth/profile', authLimiter.middleware(), requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    try {
+  app.patch(
+    '/api/auth/profile',
+    authLimiter.middleware(),
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const check = validateProfilePatch(req.body);
       if (!check.ok) {
         res.status(400).json({ error: check.error });
         return;
       }
       const uid = req.user!.id;
-      const userRow = database.db
-        .prepare('SELECT id, email, name, password_hash, created_at FROM users WHERE id = ?')
-        .get(uid) as DbUserRow | undefined;
+      const userRow = await database.queryOne<DbUserRow>(
+        'SELECT id, email, name, password_hash, created_at FROM users WHERE id = ?',
+        [uid]
+      );
       if (!userRow) {
         res.status(404).json({ error: 'Account not found.' });
         return;
@@ -491,19 +527,21 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         nextPasswordHash = await hashPassword(check.value.newPassword);
       }
 
-      database.db
-        .prepare('UPDATE users SET name = ?, password_hash = ?, updated_at = ? WHERE id = ?')
-        .run(nextName, nextPasswordHash, nowIso, uid);
+      await database.execute(
+        'UPDATE users SET name = ?, password_hash = ?, updated_at = ? WHERE id = ?',
+        [nextName, nextPasswordHash, nowIso, uid]
+      );
 
       // Rotate session when password changes
       if (check.value.newPassword && req.sessionHash) {
-        database.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(uid);
-        createSessionForUser(database, uid, true, req, res);
+        await database.execute('DELETE FROM sessions WHERE user_id = ?', [uid]);
+        await createSessionForUser(database, uid, true, req, res);
       }
 
-      const countRow = database.db
-        .prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
-        .get(uid) as { cnt: number };
+      const countRow = await database.queryOne<{ cnt: number | string }>(
+        'SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?',
+        [uid]
+      );
 
       res.json({
         user: {
@@ -514,131 +552,157 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           passkeyCount: Number(countRow?.cnt || 0),
         },
       });
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
   // --- Auth: Active Sessions & Revocation ---
-  app.get('/api/auth/sessions', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const nowIso = new Date().toISOString();
-    const rows = database.db
-      .prepare(
+  app.get(
+    '/api/auth/sessions',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const nowIso = new Date().toISOString();
+      const rows = await database.queryAll<{
+        id: string;
+        remember_me: number | string;
+        user_agent: string;
+        expires_at: string;
+        created_at: string;
+      }>(
         `SELECT id, remember_me, user_agent, expires_at, created_at
-         FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`
-      )
-      .all(req.user!.id, nowIso) as Array<{
-      id: string;
-      remember_me: number;
-      user_agent: string;
-      expires_at: string;
-      created_at: string;
-    }>;
+         FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`,
+        [req.user!.id, nowIso]
+      );
 
-    res.json({
-      sessions: rows.map((s) => ({
-        id: s.id,
-        current: s.id === req.sessionHash,
-        rememberMe: s.remember_me === 1,
-        userAgent: s.user_agent,
-        expiresAt: s.expires_at,
-        createdAt: s.created_at,
-      })),
-    });
-  });
+      res.json({
+        sessions: rows.map((s) => ({
+          id: s.id,
+          current: s.id === req.sessionHash,
+          rememberMe: Number(s.remember_me) === 1,
+          userAgent: s.user_agent,
+          expiresAt: s.expires_at,
+          createdAt: s.created_at,
+        })),
+      });
+    })
+  );
 
-  app.delete('/api/auth/sessions/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const resDel = database.db
-      .prepare('DELETE FROM sessions WHERE id = ? AND user_id = ?')
-      .run(req.params.id, req.user!.id);
-    if (resDel.changes === 0) {
-      res.status(404).json({ error: 'Session not found.' });
-      return;
-    }
-    if (req.params.id === req.sessionHash) {
-      clearSessionCookie(req, res);
-    }
-    res.json({ revoked: true, id: req.params.id });
-  });
+  app.delete(
+    '/api/auth/sessions/:id',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const sessionId = String(req.params.id);
+      const resDel = await database.execute(
+        'DELETE FROM sessions WHERE id = ? AND user_id = ?',
+        [sessionId, req.user!.id]
+      );
+      if (resDel.changes === 0) {
+        res.status(404).json({ error: 'Session not found.' });
+        return;
+      }
+      if (sessionId === req.sessionHash) {
+        clearSessionCookie(req, res);
+      }
+      res.json({ revoked: true, id: sessionId });
+    })
+  );
 
   // --- Auth: Enrolled Passkeys Management ---
-  app.get('/api/auth/passkeys', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const rows = database.db
-      .prepare(
+  app.get(
+    '/api/auth/passkeys',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const rows = await database.queryAll<{
+        id: string;
+        label: string;
+        counter: number | string;
+        transports_json: string;
+        created_at: string;
+      }>(
         `SELECT id, label, counter, transports_json, created_at
-         FROM passkeys WHERE user_id = ? ORDER BY created_at DESC`
-      )
-      .all(req.user!.id) as Array<{
-      id: string;
-      label: string;
-      counter: number;
-      transports_json: string;
-      created_at: string;
-    }>;
-    res.json({
-      passkeys: rows.map((p) => ({
-        id: p.id,
-        label: p.label,
-        counter: p.counter,
-        transports: JSON.parse(p.transports_json) as string[],
-        createdAt: p.created_at,
-      })),
-    });
-  });
+         FROM passkeys WHERE user_id = ? ORDER BY created_at DESC`,
+        [req.user!.id]
+      );
+      res.json({
+        passkeys: rows.map((p) => {
+          let transports: string[] = [];
+          try {
+            transports = JSON.parse(p.transports_json) as string[];
+          } catch {
+            transports = [];
+          }
+          return {
+            id: p.id,
+            label: p.label,
+            counter: Number(p.counter || 0),
+            transports,
+            createdAt: p.created_at,
+          };
+        }),
+      });
+    })
+  );
 
-  app.delete('/api/auth/passkeys/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const resDel = database.db
-      .prepare('DELETE FROM passkeys WHERE id = ? AND user_id = ?')
-      .run(req.params.id, req.user!.id);
-    if (resDel.changes === 0) {
-      res.status(404).json({ error: 'Passkey not found.' });
-      return;
-    }
-    res.json({ deleted: true, id: req.params.id });
-  });
+  app.delete(
+    '/api/auth/passkeys/:id',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const passkeyId = String(req.params.id);
+      const resDel = await database.execute(
+        'DELETE FROM passkeys WHERE id = ? AND user_id = ?',
+        [passkeyId, req.user!.id]
+      );
+      if (resDel.changes === 0) {
+        res.status(404).json({ error: 'Passkey not found.' });
+        return;
+      }
+      res.json({ deleted: true, id: passkeyId });
+    })
+  );
 
   // --- Auth: Delete Account (GDPR Right to Erasure) ---
-  app.delete('/api/auth/account', authLimiter.middleware(), requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    try {
+  app.delete(
+    '/api/auth/account',
+    authLimiter.middleware(),
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.user!.id;
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      const userRow = database.db
-        .prepare('SELECT password_hash FROM users WHERE id = ?')
-        .get(uid) as { password_hash: string } | undefined;
+      const userRow = await database.queryOne<{ password_hash: string }>(
+        'SELECT password_hash FROM users WHERE id = ?',
+        [uid]
+      );
       if (!userRow || !password || !(await verifyPassword(password, userRow.password_hash))) {
         res.status(401).json({ error: 'Confirm your current password to delete your account.' });
         return;
       }
 
-      database.db.prepare('DELETE FROM users WHERE id = ?').run(uid);
+      await database.execute('DELETE FROM users WHERE id = ?', [uid]);
       clearSessionCookie(req, res);
       res.json({ deleted: true });
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
   // --- Passkey (WebAuthn) Registration ---
   app.post(
     '/api/auth/passkey/register/options',
     authLimiter.middleware(),
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const { rpId } = resolveRpIdAndOrigin(req);
       const challenge = generatePasskeyChallenge();
       const challengeId = `pkc_${crypto.randomUUID()}`;
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
 
-      database.db
-        .prepare(
-          `INSERT INTO passkey_challenges (id, challenge, user_id, flow, expires_at)
-           VALUES (?, ?, ?, 'register', ?)`
-        )
-        .run(challengeId, challenge, req.user!.id, expiresAt);
+      await database.execute(
+        `INSERT INTO passkey_challenges (id, challenge, user_id, flow, expires_at)
+         VALUES (?, ?, ?, 'register', ?)`,
+        [challengeId, challenge, req.user!.id, expiresAt]
+      );
 
-      const existingCreds = database.db
-        .prepare('SELECT credential_id FROM passkeys WHERE user_id = ?')
-        .all(req.user!.id) as Array<{ credential_id: string }>;
+      const existingCreds = await database.queryAll<{ credential_id: string }>(
+        'SELECT credential_id FROM passkeys WHERE user_id = ?',
+        [req.user!.id]
+      );
 
       res.json({
         challengeId,
@@ -666,14 +730,14 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           },
         },
       });
-    }
+    })
   );
 
   app.post(
     '/api/auth/passkey/register/verify',
     authLimiter.middleware(),
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const { rpId, origin } = resolveRpIdAndOrigin(req);
       const { challengeId, credentialId, clientDataJSON, authenticatorData, publicKeySpki, transports, label } =
         req.body || {};
@@ -689,14 +753,16 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         return;
       }
 
-      const row = database.db
-        .prepare(
-          `SELECT id, challenge, user_id, expires_at
-           FROM passkey_challenges WHERE id = ? AND flow = 'register'`
-        )
-        .get(challengeId) as
-        | { id: string; challenge: string; user_id: string; expires_at: string }
-        | undefined;
+      const row = await database.queryOne<{
+        id: string;
+        challenge: string;
+        user_id: string;
+        expires_at: string;
+      }>(
+        `SELECT id, challenge, user_id, expires_at
+         FROM passkey_challenges WHERE id = ? AND flow = 'register'`,
+        [challengeId]
+      );
 
       if (!row || row.user_id !== req.user!.id || row.expires_at <= new Date().toISOString()) {
         res.status(400).json({ error: 'Registration challenge expired or invalid.' });
@@ -704,7 +770,7 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
       }
 
       // Single-use challenge consumption
-      database.db.prepare('DELETE FROM passkey_challenges WHERE id = ?').run(row.id);
+      await database.execute('DELETE FROM passkey_challenges WHERE id = ?', [row.id]);
 
       const authData = parseAuthData(authenticatorData);
       if (!authData || !authData.userPresent) {
@@ -743,12 +809,10 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           : 'Device Passkey';
       const safeTransports = Array.isArray(transports) ? transports.slice(0, 6) : [];
 
-      database.db
-        .prepare(
-          `INSERT INTO passkeys (id, user_id, credential_id, public_key_spki, counter, transports_json, label, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
+      await database.execute(
+        `INSERT INTO passkeys (id, user_id, credential_id, public_key_spki, counter, transports_json, label, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
           `pk_${crypto.randomUUID()}`,
           req.user!.id,
           credentialId,
@@ -756,18 +820,19 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           authData.counter,
           JSON.stringify(safeTransports),
           safeLabel,
-          nowIso
-        );
+          nowIso,
+        ]
+      );
 
       res.status(201).json({ verified: true, label: safeLabel });
-    }
+    })
   );
 
   // --- Passkey (WebAuthn) Authentication ---
   app.post(
     '/api/auth/passkey/login/options',
     authLimiter.middleware(),
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const { rpId } = resolveRpIdAndOrigin(req);
       const challenge = generatePasskeyChallenge();
       const challengeId = `pkc_${crypto.randomUUID()}`;
@@ -778,28 +843,37 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
 
       if (typeof req.body?.email === 'string' && req.body.email.trim()) {
         const emailNorm = req.body.email.trim().toLowerCase();
-        const user = database.db
-          .prepare('SELECT id FROM users WHERE email = ?')
-          .get(emailNorm) as { id: string } | undefined;
+        const user = await database.queryOne<{ id: string }>(
+          'SELECT id FROM users WHERE email = ?',
+          [emailNorm]
+        );
         if (user) {
           userId = user.id;
-          const creds = database.db
-            .prepare('SELECT credential_id, transports_json FROM passkeys WHERE user_id = ?')
-            .all(user.id) as Array<{ credential_id: string; transports_json: string }>;
-          allowCredentials = creds.map((c) => ({
-            id: c.credential_id,
-            type: 'public-key',
-            transports: JSON.parse(c.transports_json) as string[],
-          }));
+          const creds = await database.queryAll<{ credential_id: string; transports_json: string }>(
+            'SELECT credential_id, transports_json FROM passkeys WHERE user_id = ?',
+            [user.id]
+          );
+          allowCredentials = creds.map((c) => {
+            let transports: string[] = [];
+            try {
+              transports = JSON.parse(c.transports_json) as string[];
+            } catch {
+              transports = [];
+            }
+            return {
+              id: c.credential_id,
+              type: 'public-key',
+              transports,
+            };
+          });
         }
       }
 
-      database.db
-        .prepare(
-          `INSERT INTO passkey_challenges (id, challenge, user_id, flow, expires_at)
-           VALUES (?, ?, ?, 'login', ?)`
-        )
-        .run(challengeId, challenge, userId, expiresAt);
+      await database.execute(
+        `INSERT INTO passkey_challenges (id, challenge, user_id, flow, expires_at)
+         VALUES (?, ?, ?, 'login', ?)`,
+        [challengeId, challenge, userId, expiresAt]
+      );
 
       res.json({
         challengeId,
@@ -811,13 +885,13 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           allowCredentials,
         },
       });
-    }
+    })
   );
 
   app.post(
     '/api/auth/passkey/login/verify',
     authLimiter.middleware(),
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const { rpId, origin } = resolveRpIdAndOrigin(req);
       const { challengeId, credentialId, clientDataJSON, authenticatorData, signature, remember } =
         req.body || {};
@@ -833,35 +907,35 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         return;
       }
 
-      const challRow = database.db
-        .prepare(
-          `SELECT id, challenge, expires_at FROM passkey_challenges WHERE id = ? AND flow = 'login'`
-        )
-        .get(challengeId) as { id: string; challenge: string; expires_at: string } | undefined;
+      const challRow = await database.queryOne<{
+        id: string;
+        challenge: string;
+        expires_at: string;
+      }>(
+        `SELECT id, challenge, expires_at FROM passkey_challenges WHERE id = ? AND flow = 'login'`,
+        [challengeId]
+      );
 
       if (!challRow || challRow.expires_at <= new Date().toISOString()) {
         res.status(400).json({ error: 'Passkey sign-in challenge expired or invalid.' });
         return;
       }
-      database.db.prepare('DELETE FROM passkey_challenges WHERE id = ?').run(challRow.id);
+      await database.execute('DELETE FROM passkey_challenges WHERE id = ?', [challRow.id]);
 
-      const cred = database.db
-        .prepare(
-          `SELECT p.id, p.user_id, p.public_key_spki, p.counter, u.email, u.name, u.created_at
-           FROM passkeys p JOIN users u ON u.id = p.user_id
-           WHERE p.credential_id = ?`
-        )
-        .get(credentialId) as
-        | {
-            id: string;
-            user_id: string;
-            public_key_spki: string;
-            counter: number;
-            email: string;
-            name: string;
-            created_at: string;
-          }
-        | undefined;
+      const cred = await database.queryOne<{
+        id: string;
+        user_id: string;
+        public_key_spki: string;
+        counter: number | string;
+        email: string;
+        name: string;
+        created_at: string;
+      }>(
+        `SELECT p.id, p.user_id, p.public_key_spki, p.counter, u.email, u.name, u.created_at
+         FROM passkeys p JOIN users u ON u.id = p.user_id
+         WHERE p.credential_id = ?`,
+        [credentialId]
+      );
 
       if (!cred) {
         res.status(401).json({ error: 'Passkey not recognized for any Mindora space.' });
@@ -874,7 +948,8 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         return;
       }
 
-      if (cred.counter > 0 && authData.counter <= cred.counter) {
+      const storedCounter = Number(cred.counter || 0);
+      if (storedCounter > 0 && authData.counter <= storedCounter) {
         res.status(401).json({ error: 'Passkey counter replay detected.' });
         return;
       }
@@ -904,19 +979,21 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
         return;
       }
 
-      database.db
-        .prepare('UPDATE passkeys SET counter = ? WHERE id = ?')
-        .run(authData.counter, cred.id);
+      await database.execute('UPDATE passkeys SET counter = ? WHERE id = ?', [
+        authData.counter,
+        cred.id,
+      ]);
 
       if (req.sessionHash) {
-        database.db.prepare('DELETE FROM sessions WHERE id = ?').run(req.sessionHash);
+        await database.execute('DELETE FROM sessions WHERE id = ?', [req.sessionHash]);
       }
 
-      createSessionForUser(database, cred.user_id, Boolean(remember), req, res);
+      await createSessionForUser(database, cred.user_id, Boolean(remember), req, res);
 
-      const countRow = database.db
-        .prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
-        .get(cred.user_id) as { cnt: number };
+      const countRow = await database.queryOne<{ cnt: number | string }>(
+        'SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?',
+        [cred.user_id]
+      );
 
       res.json({
         user: {
@@ -926,403 +1003,507 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
           createdAt: cred.created_at,
           passkeyCount: Number(countRow?.cnt || 1),
         },
-        workspace: readUserWorkspace(database, cred.user_id),
+        workspace: await readUserWorkspace(database, cred.user_id),
       });
-    }
+    })
   );
 
   // --- Workspace Read & Guest Sync ---
-  app.get('/api/workspace', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    res.json(readUserWorkspace(database, req.user!.id));
-  });
+  app.get(
+    '/api/workspace',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      res.json(await readUserWorkspace(database, req.user!.id));
+    })
+  );
 
-  app.post('/api/workspace/sync', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const check = validateWorkspaceSyncInput(req.body);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    syncIntoUser(database, req.user!.id, check.value);
-    res.json(readUserWorkspace(database, req.user!.id));
-  });
+  app.post(
+    '/api/workspace/sync',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const check = validateWorkspaceSyncInput(req.body);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      await syncIntoUser(database, req.user!.id, check.value);
+      res.json(await readUserWorkspace(database, req.user!.id));
+    })
+  );
 
-  app.post('/api/workspace/reset', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const uid = req.user!.id;
-    database.clearUserWorkspace(uid);
-    if (req.body?.seedSamples === true) {
-      database.seedDefaultWorkspace(uid);
-    }
-    res.json(readUserWorkspace(database, uid));
-  });
+  app.post(
+    '/api/workspace/reset',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.user!.id;
+      await database.clearUserWorkspace(uid);
+      if (req.body?.seedSamples === true) {
+        await database.seedDefaultWorkspace(uid);
+      }
+      res.json(await readUserWorkspace(database, uid));
+    })
+  );
 
-  app.get('/api/house', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const ws = readUserWorkspace(database, req.user!.id);
-    const expansion = buildHouseExpansionState(ws.memories, ws.intentions, ws.checkIns);
-    const folios = buildDynamicHallFolios(ws.memories, ws.intentions, ws.checkIns);
-    const rooms = Array.from(expansion.roomByPictureIndex.values()).sort(
-      (a, b) => a.roomNumber - b.roomNumber
-    );
-    res.json({
-      totalRecords: expansion.totalRecords,
-      userAddedCount: expansion.userAddedCount,
-      litRooms: expansion.litRooms,
-      wingLevel: expansion.wingLevel,
-      stageName: expansion.stageName,
-      growthFraction: expansion.growthFraction,
-      folioCount: folios.length,
-      rooms,
-    });
-  });
+  app.get(
+    '/api/house',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const ws = await readUserWorkspace(database, req.user!.id);
+      const expansion = buildHouseExpansionState(ws.memories, ws.intentions, ws.checkIns);
+      const folios = buildDynamicHallFolios(ws.memories, ws.intentions, ws.checkIns);
+      const rooms = Array.from(expansion.roomByPictureIndex.values()).sort(
+        (a, b) => a.roomNumber - b.roomNumber
+      );
+      res.json({
+        totalRecords: expansion.totalRecords,
+        userAddedCount: expansion.userAddedCount,
+        litRooms: expansion.litRooms,
+        wingLevel: expansion.wingLevel,
+        stageName: expansion.stageName,
+        growthFraction: expansion.growthFraction,
+        folioCount: folios.length,
+        rooms,
+      });
+    })
+  );
 
-  app.get('/api/workspace/export', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const ws = readUserWorkspace(database, req.user!.id);
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader(
-      'Content-Disposition',
-      'attachment; filename="mindora-context-export.json"'
-    );
-    res.send(
-      JSON.stringify(
-        {
-          exportedAt: new Date().toISOString(),
-          user: { email: req.user!.email, name: req.user!.name },
-          memories: ws.memories,
-          intentions: ws.intentions,
-          checkIns: ws.checkIns,
-          ledgerPins: ws.ledgerPins,
-        },
-        null,
-        2
-      )
-    );
-  });
+  app.get(
+    '/api/workspace/export',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const ws = await readUserWorkspace(database, req.user!.id);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="mindora-context-export.json"'
+      );
+      res.send(
+        JSON.stringify(
+          {
+            exportedAt: new Date().toISOString(),
+            user: { email: req.user!.email, name: req.user!.name },
+            memories: ws.memories,
+            intentions: ws.intentions,
+            checkIns: ws.checkIns,
+            ledgerPins: ws.ledgerPins,
+          },
+          null,
+          2
+        )
+      );
+    })
+  );
 
   // --- Memories CRUD & Search ---
-  app.get('/api/memories', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const uid = req.user!.id;
-    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
-    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
-    const offset = Math.max(0, Number(req.query.offset) || 0);
+  app.get(
+    '/api/memories',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.user!.id;
+      const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
 
-    const rows = database.db
-      .prepare(
+      const rows = await database.queryAll<DbMemoryRow>(
         `SELECT id, content, category, created_at, entities_json, linked_intention_id, corrected_by_user
-         FROM memories WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`
-      )
-      .all(uid) as unknown as DbMemoryRow[];
+         FROM memories WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`,
+        [uid]
+      );
 
-    const mapped = rows.map(mapMemoryRow).filter((m) => {
-      if (category && category !== 'all' && m.category !== category) return false;
-      if (q) {
-        const hit =
-          m.content.toLowerCase().includes(q) ||
-          m.entities.some((e) => e.label.toLowerCase().includes(q));
-        if (!hit) return false;
+      const mapped = rows.map(mapMemoryRow).filter((m) => {
+        if (category && category !== 'all' && m.category !== category) return false;
+        if (q) {
+          const hit =
+            m.content.toLowerCase().includes(q) ||
+            m.entities.some((e) => e.label.toLowerCase().includes(q));
+          if (!hit) return false;
+        }
+        return true;
+      });
+
+      res.json({
+        total: mapped.length,
+        limit,
+        offset,
+        memories: mapped.slice(offset, offset + limit),
+      });
+    })
+  );
+
+  app.post(
+    '/api/memories',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const check = validateMemoryCreate(req.body);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
       }
-      return true;
-    });
+      const uid = req.user!.id;
+      const intRows = await database.queryAll<DbIntentionRow>(
+        `SELECT id, title, target_window, created_at, status, what_actually_happened, what_changed
+         FROM intentions WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC`,
+        [uid]
+      );
+      const intentions = intRows.map(mapIntentionRow);
+      const today = new Date().toISOString().slice(0, 10);
+      const created = extractStructuredCapture(
+        check.value.content,
+        check.value.category,
+        intentions,
+        today
+      );
+      const nowIso = new Date().toISOString();
 
-    res.json({
-      total: mapped.length,
-      limit,
-      offset,
-      memories: mapped.slice(offset, offset + limit),
-    });
-  });
-
-  app.post('/api/memories', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const check = validateMemoryCreate(req.body);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    const uid = req.user!.id;
-    const currentWs = readUserWorkspace(database, uid);
-    const today = new Date().toISOString().slice(0, 10);
-    const created = extractStructuredCapture(
-      check.value.content,
-      check.value.category,
-      currentWs.intentions,
-      today
-    );
-    const nowIso = new Date().toISOString();
-
-    database.db
-      .prepare(
+      await database.execute(
         `INSERT INTO memories
           (user_id, id, content, category, created_at, entities_json, linked_intention_id, corrected_by_user, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-      )
-      .run(
-        uid,
-        created.id,
-        created.content,
-        created.category,
-        created.createdAt,
-        JSON.stringify(created.entities),
-        created.linkedIntentionId ?? null,
-        nowIso
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        [
+          uid,
+          created.id,
+          created.content,
+          created.category,
+          created.createdAt,
+          JSON.stringify(created.entities),
+          created.linkedIntentionId ?? null,
+          nowIso,
+        ]
       );
 
-    res.status(201).json({ memory: created });
-  });
+      res.status(201).json({ memory: created });
+    })
+  );
 
-  app.patch('/api/memories/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const check = validateMemoryPatch(req.body);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    const uid = req.user!.id;
-    const memId = req.params.id;
-    const existing = database.db
-      .prepare('SELECT id FROM memories WHERE user_id = ? AND id = ?')
-      .get(uid, memId);
-    if (!existing) {
-      res.status(404).json({ error: 'Memory record not found.' });
-      return;
-    }
-
-    const updatedEntities = extractEntitiesFromText(check.value.content);
-    const nowIso = new Date().toISOString();
-
-    database.db
-      .prepare(
-        `UPDATE memories
-         SET content = ?, entities_json = ?, corrected_by_user = 1, updated_at = ?
-         WHERE user_id = ? AND id = ?`
-      )
-      .run(check.value.content, JSON.stringify(updatedEntities), nowIso, uid, memId);
-
-    const updatedRow = database.db
-      .prepare(
+  app.patch(
+    '/api/memories/:id',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const check = validateMemoryPatch(req.body);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      const uid = req.user!.id;
+      const memId = String(req.params.id);
+      const existing = await database.queryOne<DbMemoryRow>(
         `SELECT id, content, category, created_at, entities_json, linked_intention_id, corrected_by_user
-         FROM memories WHERE user_id = ? AND id = ?`
-      )
-      .get(uid, memId) as unknown as DbMemoryRow;
+         FROM memories WHERE user_id = ? AND id = ?`,
+        [uid, memId]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Memory record not found.' });
+        return;
+      }
 
-    res.json({ memory: mapMemoryRow(updatedRow) });
-  });
+      if (check.value.linkedIntentionId) {
+        const targetInt = await database.queryOne<{ id: string }>(
+          'SELECT id FROM intentions WHERE user_id = ? AND id = ?',
+          [uid, check.value.linkedIntentionId]
+        );
+        if (!targetInt) {
+          res.status(404).json({ error: 'Linked intention not found.' });
+          return;
+        }
+      }
 
-  app.delete('/api/memories/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const uid = req.user!.id;
-    const memId = req.params.id;
-    const result = database.db
-      .prepare('DELETE FROM memories WHERE user_id = ? AND id = ?')
-      .run(uid, memId);
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Memory record not found.' });
-      return;
-    }
-    res.json({ deleted: true, id: memId });
-  });
+      const nextContent = check.value.content ?? existing.content;
+      const nextEntitiesJson =
+        check.value.content !== undefined
+          ? JSON.stringify(extractEntitiesFromText(check.value.content))
+          : existing.entities_json;
+      const nextLinkedIntentionId =
+        check.value.linkedIntentionId !== undefined
+          ? check.value.linkedIntentionId
+          : existing.linked_intention_id;
+      const nextCorrected =
+        check.value.content !== undefined ? 1 : Number(existing.corrected_by_user);
+      const nowIso = new Date().toISOString();
+
+      await database.execute(
+        `UPDATE memories
+         SET content = ?, entities_json = ?, linked_intention_id = ?, corrected_by_user = ?, updated_at = ?
+         WHERE user_id = ? AND id = ?`,
+        [
+          nextContent,
+          nextEntitiesJson,
+          nextLinkedIntentionId ?? null,
+          nextCorrected,
+          nowIso,
+          uid,
+          memId,
+        ]
+      );
+
+      const updatedRow = await database.queryOne<DbMemoryRow>(
+        `SELECT id, content, category, created_at, entities_json, linked_intention_id, corrected_by_user
+         FROM memories WHERE user_id = ? AND id = ?`,
+        [uid, memId]
+      );
+
+      res.json({ memory: mapMemoryRow(updatedRow!) });
+    })
+  );
+
+  app.delete(
+    '/api/memories/:id',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.user!.id;
+      const memId = String(req.params.id);
+      const result = await database.execute(
+        'DELETE FROM memories WHERE user_id = ? AND id = ?',
+        [uid, memId]
+      );
+      if (result.changes === 0) {
+        res.status(404).json({ error: 'Memory record not found.' });
+        return;
+      }
+      res.json({ deleted: true, id: memId });
+    })
+  );
 
   // --- Intentions & Check-ins ---
-  app.post('/api/intentions', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const check = validateIntentionCreate(req.body);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    const uid = req.user!.id;
-    const today = new Date().toISOString().slice(0, 10);
-    const nowIso = new Date().toISOString();
-    const created: IntentionRecord = {
-      id: createUniqueId('int'),
-      title: check.value.title,
-      targetWindow: check.value.targetWindow,
-      createdAt: today,
-      status: 'active',
-      whatActuallyHappened: 'Intention declared; awaiting first progress check-in.',
-      whatChanged: 'Log an update once work begins.',
-    };
+  app.post(
+    '/api/intentions',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const check = validateIntentionCreate(req.body);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      const uid = req.user!.id;
+      const today = new Date().toISOString().slice(0, 10);
+      const nowIso = new Date().toISOString();
+      const created: IntentionRecord = {
+        id: createUniqueId('int'),
+        title: check.value.title,
+        targetWindow: check.value.targetWindow,
+        createdAt: today,
+        status: 'active',
+        whatActuallyHappened: 'Intention declared; awaiting first progress check-in.',
+        whatChanged: 'Log an update once work begins.',
+      };
 
-    database.db
-      .prepare(
-        `INSERT INTO intentions
-          (user_id, id, title, target_window, created_at, status, what_actually_happened, what_changed, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        uid,
-        created.id,
-        created.title,
-        created.targetWindow,
-        created.createdAt,
-        created.status,
-        created.whatActuallyHappened,
-        created.whatChanged,
-        nowIso
+      await database.transaction(async (tx) => {
+        await tx.execute(
+          `INSERT INTO intentions
+            (user_id, id, title, target_window, created_at, status, what_actually_happened, what_changed, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            uid,
+            created.id,
+            created.title,
+            created.targetWindow,
+            created.createdAt,
+            created.status,
+            created.whatActuallyHappened,
+            created.whatChanged,
+            nowIso,
+          ]
+        );
+
+        if (check.value.linkedMemoryId) {
+          await tx.execute(
+            `UPDATE memories
+             SET linked_intention_id = ?, updated_at = ?
+             WHERE user_id = ? AND id = ?`,
+            [created.id, nowIso, uid, check.value.linkedMemoryId]
+          );
+        }
+      });
+
+      res.status(201).json({ intention: created });
+    })
+  );
+
+  app.patch(
+    '/api/intentions/:id',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const check = validateIntentionPatch(req.body);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      const uid = req.user!.id;
+      const intId = String(req.params.id);
+      const existingRow = await database.queryOne<DbIntentionRow>(
+        `SELECT id, title, target_window, created_at, status, what_actually_happened, what_changed
+         FROM intentions WHERE user_id = ? AND id = ?`,
+        [uid, intId]
+      );
+      if (!existingRow) {
+        res.status(404).json({ error: 'Intention not found.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextStatus = check.value.status ?? existingRow.status;
+      const nextTitle = check.value.title ?? existingRow.title;
+      const nextTargetWindow = check.value.targetWindow ?? existingRow.target_window;
+
+      await database.execute(
+        'UPDATE intentions SET status = ?, title = ?, target_window = ?, updated_at = ? WHERE user_id = ? AND id = ?',
+        [nextStatus, nextTitle, nextTargetWindow, nowIso, uid, intId]
       );
 
-    res.status(201).json({ intention: created });
-  });
-
-  app.patch('/api/intentions/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const check = validateIntentionPatch(req.body);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    const uid = req.user!.id;
-    const intId = req.params.id;
-    const existingRow = database.db
-      .prepare(
+      const row = await database.queryOne<DbIntentionRow>(
         `SELECT id, title, target_window, created_at, status, what_actually_happened, what_changed
-         FROM intentions WHERE user_id = ? AND id = ?`
-      )
-      .get(uid, intId) as unknown as DbIntentionRow | undefined;
-    if (!existingRow) {
-      res.status(404).json({ error: 'Intention not found.' });
-      return;
-    }
+         FROM intentions WHERE user_id = ? AND id = ?`,
+        [uid, intId]
+      );
+      res.json({ intention: mapIntentionRow(row!) });
+    })
+  );
 
-    const nowIso = new Date().toISOString();
-    const nextStatus = check.value.status ?? existingRow.status;
-    const nextTitle = check.value.title ?? existingRow.title;
-    const nextTargetWindow = check.value.targetWindow ?? existingRow.target_window;
+  app.delete(
+    '/api/intentions/:id',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.user!.id;
+      const intId = String(req.params.id);
+      let deletedChanges = 0;
 
-    database.db
-      .prepare(
-        'UPDATE intentions SET status = ?, title = ?, target_window = ?, updated_at = ? WHERE user_id = ? AND id = ?'
-      )
-      .run(nextStatus, nextTitle, nextTargetWindow, nowIso, uid, intId);
+      await database.transaction(async (tx) => {
+        await tx.execute(
+          'UPDATE memories SET linked_intention_id = NULL WHERE user_id = ? AND linked_intention_id = ?',
+          [uid, intId]
+        );
+        await tx.execute(
+          'DELETE FROM check_ins WHERE user_id = ? AND intention_id = ?',
+          [uid, intId]
+        );
+        const resDel = await tx.execute(
+          'DELETE FROM intentions WHERE user_id = ? AND id = ?',
+          [uid, intId]
+        );
+        deletedChanges = resDel.changes;
+      });
 
-    const row = database.db
-      .prepare(
+      if (deletedChanges === 0) {
+        res.status(404).json({ error: 'Intention not found.' });
+        return;
+      }
+      res.json({ deleted: true, id: intId });
+    })
+  );
+
+  app.post(
+    '/api/checkins',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const check = validateCheckInCreate(req.body);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      const uid = req.user!.id;
+      const intRow = await database.queryOne<DbIntentionRow>(
         `SELECT id, title, target_window, created_at, status, what_actually_happened, what_changed
-         FROM intentions WHERE user_id = ? AND id = ?`
-      )
-      .get(uid, intId) as unknown as DbIntentionRow;
-    res.json({ intention: mapIntentionRow(row) });
-  });
+         FROM intentions WHERE user_id = ? AND id = ?`,
+        [uid, check.value.intentionId]
+      );
 
-  app.delete('/api/intentions/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const uid = req.user!.id;
-    const intId = req.params.id;
-    let deletedChanges = 0;
-    database.transaction(() => {
-      database.db
-        .prepare('UPDATE memories SET linked_intention_id = NULL WHERE user_id = ? AND linked_intention_id = ?')
-        .run(uid, intId);
-      database.db
-        .prepare('DELETE FROM check_ins WHERE user_id = ? AND intention_id = ?')
-        .run(uid, intId);
-      const resDel = database.db
-        .prepare('DELETE FROM intentions WHERE user_id = ? AND id = ?')
-        .run(uid, intId);
-      deletedChanges = Number(resDel.changes);
-    });
-    if (deletedChanges === 0) {
-      res.status(404).json({ error: 'Intention not found.' });
-      return;
-    }
-    res.json({ deleted: true, id: intId });
-  });
+      if (!intRow) {
+        res.status(404).json({ error: 'Target intention not found.' });
+        return;
+      }
 
-  app.post('/api/checkins', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const check = validateCheckInCreate(req.body);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    const uid = req.user!.id;
-    const intRow = database.db
-      .prepare(
-        `SELECT id, title, target_window, created_at, status, what_actually_happened, what_changed
-         FROM intentions WHERE user_id = ? AND id = ?`
-      )
-      .get(uid, check.value.intentionId) as unknown as DbIntentionRow | undefined;
+      const parent = mapIntentionRow(intRow);
+      const tension = detectContradiction(parent, check.value.note);
+      const today = new Date().toISOString().slice(0, 10);
+      const nowIso = new Date().toISOString();
+      const entry: CheckInEntry = {
+        id: createUniqueId('chk'),
+        intentionId: parent.id,
+        note: check.value.note,
+        date: today,
+        outcomeType: tension.outcomeType,
+      };
 
-    if (!intRow) {
-      res.status(404).json({ error: 'Target intention not found.' });
-      return;
-    }
-
-    const parent = mapIntentionRow(intRow);
-    const tension = detectContradiction(parent, check.value.note);
-    const today = new Date().toISOString().slice(0, 10);
-    const nowIso = new Date().toISOString();
-    const entry: CheckInEntry = {
-      id: createUniqueId('chk'),
-      intentionId: parent.id,
-      note: check.value.note,
-      date: today,
-      outcomeType: tension.outcomeType,
-    };
-
-    database.transaction(() => {
-      database.db
-        .prepare(
+      await database.transaction(async (tx) => {
+        await tx.execute(
           `INSERT INTO check_ins (user_id, id, intention_id, note, date, outcome_type, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(uid, entry.id, entry.intentionId, entry.note, entry.date, entry.outcomeType, nowIso);
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [uid, entry.id, entry.intentionId, entry.note, entry.date, entry.outcomeType, nowIso]
+        );
 
-      database.db
-        .prepare(
+        await tx.execute(
           `UPDATE intentions
            SET status = ?, what_actually_happened = ?, what_changed = ?, updated_at = ?
-           WHERE user_id = ? AND id = ?`
-        )
-        .run(tension.suggestedStatus, entry.note, tension.summary, nowIso, uid, parent.id);
-    });
+           WHERE user_id = ? AND id = ?`,
+          [tension.suggestedStatus, entry.note, tension.summary, nowIso, uid, parent.id]
+        );
+      });
 
-    res.status(201).json({
-      checkIn: entry,
-      tensionSummary: tension.summary,
-      updatedIntention: {
-        ...parent,
-        status: tension.suggestedStatus,
-        whatActuallyHappened: entry.note,
-        whatChanged: tension.summary,
-      },
-    });
-  });
+      res.status(201).json({
+        checkIn: entry,
+        tensionSummary: tension.summary,
+        updatedIntention: {
+          ...parent,
+          status: tension.suggestedStatus,
+          whatActuallyHappened: entry.note,
+          whatChanged: tension.summary,
+        },
+      });
+    })
+  );
 
   // --- Weekly Review ---
-  app.get('/api/review/weekly', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const ws = readUserWorkspace(database, req.user!.id);
-    res.json(computeWeeklyReview(ws.memories, ws.intentions, ws.checkIns));
-  });
+  app.get(
+    '/api/review/weekly',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const ws = await readUserWorkspace(database, req.user!.id);
+      res.json(computeWeeklyReview(ws.memories, ws.intentions, ws.checkIns));
+    })
+  );
 
   // --- Ledger Pins ---
-  app.put('/api/ledger', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const check = validateLedgerPinsInput(req.body);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    const uid = req.user!.id;
-    const nowIso = new Date().toISOString();
-
-    database.transaction(() => {
-      database.db.prepare('DELETE FROM ledger_pins WHERE user_id = ?').run(uid);
-      const ins = database.db.prepare(
-        `INSERT INTO ledger_pins (user_id, id, folio_id, lens, horizon, frame_style, quantity, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const item of check.value) {
-        ins.run(
-          uid,
-          item.id,
-          item.folioId,
-          item.lens,
-          item.horizon,
-          item.frameStyle,
-          item.quantity,
-          nowIso
-        );
+  app.put(
+    '/api/ledger',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const check = validateLedgerPinsInput(req.body);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
       }
-    });
+      const uid = req.user!.id;
+      const nowIso = new Date().toISOString();
 
-    res.json({ saved: check.value.length });
-  });
+      await database.transaction(async (tx) => {
+        await tx.execute('DELETE FROM ledger_pins WHERE user_id = ?', [uid]);
+        for (const item of check.value) {
+          await tx.execute(
+            `INSERT INTO ledger_pins (user_id, id, folio_id, lens, horizon, frame_style, quantity, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              uid,
+              item.id,
+              item.folioId,
+              item.lens,
+              item.horizon,
+              item.frameStyle,
+              item.quantity,
+              nowIso,
+            ]
+          );
+        }
+      });
+
+      res.json({ saved: check.value.length });
+    })
+  );
 
   // --- Grounded Contextual AI ---
-  app.post('/api/ai/query', aiLimiter.middleware(), async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    try {
+  app.post(
+    '/api/ai/query',
+    aiLimiter.middleware(),
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const check = validateAiQueryInput(req.body);
       if (!check.ok) {
         res.status(400).json({ error: check.error });
@@ -1333,7 +1514,7 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
       let intentions: IntentionRecord[] = check.value.intentions ?? [];
 
       if (req.user) {
-        const ws = readUserWorkspace(database, req.user.id);
+        const ws = await readUserWorkspace(database, req.user.id);
         memories = ws.memories;
         intentions = ws.intentions;
       }
@@ -1345,79 +1526,90 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
       );
 
       if (req.user) {
-        database.db
-          .prepare(
-            `INSERT INTO ai_audit_logs (id, user_id, question, provider, cited_ids_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)`
-          )
-          .run(
+        await database.execute(
+          `INSERT INTO ai_audit_logs (id, user_id, question, provider, cited_ids_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [
             `ai_${crypto.randomUUID()}`,
             req.user.id,
             check.value.question,
             result.provider,
             JSON.stringify(result.citations.map((c) => c.id)),
-            new Date().toISOString()
-          );
+            new Date().toISOString(),
+          ]
+        );
       }
 
       res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
-  app.get('/api/ai/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const rows = database.db
-      .prepare(
+  app.get(
+    '/api/ai/history',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const rows = await database.queryAll<{
+        id: string;
+        question: string;
+        provider: string;
+        cited_ids_json: string;
+        created_at: string;
+      }>(
         `SELECT id, question, provider, cited_ids_json, created_at
-         FROM ai_audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 20`
-      )
-      .all(req.user!.id) as Array<{
-      id: string;
-      question: string;
-      provider: string;
-      cited_ids_json: string;
-      created_at: string;
-    }>;
-    res.json({
-      history: rows.map((r) => ({
-        id: r.id,
-        question: r.question,
-        provider: r.provider,
-        citedIds: JSON.parse(r.cited_ids_json) as string[],
-        createdAt: r.created_at,
-      })),
-    });
-  });
+         FROM ai_audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 20`,
+        [req.user!.id]
+      );
+      res.json({
+        history: rows.map((r) => {
+          let citedIds: string[] = [];
+          try {
+            citedIds = JSON.parse(r.cited_ids_json) as string[];
+          } catch {
+            citedIds = [];
+          }
+          return {
+            id: r.id,
+            question: r.question,
+            provider: r.provider,
+            citedIds,
+            createdAt: r.created_at,
+          };
+        }),
+      });
+    })
+  );
 
   // --- Waitlist ---
-  app.post('/api/waitlist', authLimiter.middleware(), (req: Request, res: Response) => {
-    const emailCheck = validateEmailInput(req.body?.email);
-    if (!emailCheck.ok) {
-      res.status(400).json({ error: emailCheck.error });
-      return;
-    }
-    const primaryUse =
-      typeof req.body?.primaryUse === 'string' && req.body.primaryUse.trim()
-        ? req.body.primaryUse.trim().slice(0, 120)
-        : 'Goal & intention tracking';
-    const submittedAt = new Date().toISOString().slice(0, 10);
+  app.post(
+    '/api/waitlist',
+    authLimiter.middleware(),
+    asyncHandler(async (req: Request, res: Response) => {
+      const emailCheck = validateEmailInput(req.body?.email);
+      if (!emailCheck.ok) {
+        res.status(400).json({ error: emailCheck.error });
+        return;
+      }
+      const primaryUse =
+        typeof req.body?.primaryUse === 'string' && req.body.primaryUse.trim()
+          ? req.body.primaryUse.trim().slice(0, 120)
+          : 'Goal & intention tracking';
+      const submittedAt = new Date().toISOString().slice(0, 10);
 
-    database.db
-      .prepare(
+      await database.execute(
         `INSERT INTO waitlist_entries (id, email, primary_use, submitted_at)
          VALUES (?, ?, ?, ?)
-         ON CONFLICT(email) DO UPDATE SET primary_use = excluded.primary_use, submitted_at = excluded.submitted_at`
-      )
-      .run(`wl_${crypto.randomUUID()}`, emailCheck.value, primaryUse, submittedAt);
+         ON CONFLICT(email) DO UPDATE SET primary_use = excluded.primary_use, submitted_at = excluded.submitted_at`,
+        [`wl_${crypto.randomUUID()}`, emailCheck.value, primaryUse, submittedAt]
+      );
 
-    res.status(201).json({
-      reserved: true,
-      email: emailCheck.value,
-      primaryUse,
-      submittedAt,
-    });
-  });
+      res.status(201).json({
+        reserved: true,
+        email: emailCheck.value,
+        primaryUse,
+        submittedAt,
+      });
+    })
+  );
 
   // Catch-all for unknown /api routes
   app.use('/api', (_req: Request, res: Response) => {
@@ -1435,7 +1627,7 @@ export function createMindoraApp(database: MindoraDatabase): express.Express {
   return app;
 }
 
-function syncIntoUser(
+async function syncIntoUser(
   database: MindoraDatabase,
   userId: string,
   payload: {
@@ -1443,27 +1635,30 @@ function syncIntoUser(
     intentions: IntentionRecord[];
     checkIns: CheckInEntry[];
   }
-): void {
+): Promise<void> {
   const nowIso = new Date().toISOString();
-  const insertInt = database.db.prepare(`
-    INSERT OR IGNORE INTO intentions
+  const insertIntSql = `
+    INSERT INTO intentions
       (user_id, id, title, target_window, created_at, status, what_actually_happened, what_changed, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertMem = database.db.prepare(`
-    INSERT OR IGNORE INTO memories
+    ON CONFLICT (user_id, id) DO NOTHING
+  `;
+  const insertMemSql = `
+    INSERT INTO memories
       (user_id, id, content, category, created_at, entities_json, linked_intention_id, corrected_by_user, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertChk = database.db.prepare(`
-    INSERT OR IGNORE INTO check_ins
+    ON CONFLICT (user_id, id) DO NOTHING
+  `;
+  const insertChkSql = `
+    INSERT INTO check_ins
       (user_id, id, intention_id, note, date, outcome_type, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
+    ON CONFLICT (user_id, id) DO NOTHING
+  `;
 
-  database.transaction(() => {
+  await database.transaction(async (tx) => {
     for (const i of payload.intentions) {
-      insertInt.run(
+      await tx.execute(insertIntSql, [
         userId,
         i.id,
         i.title,
@@ -1472,11 +1667,11 @@ function syncIntoUser(
         i.status || 'active',
         i.whatActuallyHappened || '',
         i.whatChanged || '',
-        nowIso
-      );
+        nowIso,
+      ]);
     }
     for (const m of payload.memories) {
-      insertMem.run(
+      await tx.execute(insertMemSql, [
         userId,
         m.id,
         m.content,
@@ -1485,24 +1680,24 @@ function syncIntoUser(
         JSON.stringify(Array.isArray(m.entities) ? m.entities : []),
         m.linkedIntentionId ?? null,
         m.correctedByUser ? 1 : 0,
-        nowIso
-      );
+        nowIso,
+      ]);
     }
     for (const c of payload.checkIns) {
-      // Only insert check-ins whose intention exists for this user
-      const hasParent = database.db
-        .prepare('SELECT 1 FROM intentions WHERE user_id = ? AND id = ?')
-        .get(userId, c.intentionId);
+      const hasParent = await tx.queryOne(
+        'SELECT 1 FROM intentions WHERE user_id = ? AND id = ?',
+        [userId, c.intentionId]
+      );
       if (hasParent) {
-        insertChk.run(
+        await tx.execute(insertChkSql, [
           userId,
           c.id,
           c.intentionId,
           c.note,
           c.date || nowIso.slice(0, 10),
           c.outcomeType || 'progress',
-          nowIso
-        );
+          nowIso,
+        ]);
       }
     }
   });

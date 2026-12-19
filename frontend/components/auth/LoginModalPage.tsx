@@ -18,6 +18,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AuthUser,
+  buildApiUrl,
   EnrolledPasskey,
   mindoraApi,
   ServerWorkspacePayload,
@@ -301,15 +302,18 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
   };
 
   const handleRevokePasskey = async (id: string) => {
+    setErrorMsg(null);
     setBusy(`del-pk-${id}`);
     try {
       const res = await mindoraApi.deletePasskey(id);
-      if (res.ok) {
-        setEnrolledPasskeys((prev) => prev.filter((p) => p.id !== id));
-        const meRes = await mindoraApi.getSessionMe();
-        if (meRes.ok && meRes.data?.user) {
-          onUserUpdated(meRes.data.user);
-        }
+      if (!res.ok) {
+        setErrorMsg(res.error || 'Could not remove passkey.');
+        return;
+      }
+      setEnrolledPasskeys((prev) => prev.filter((p) => p.id !== id));
+      const meRes = await mindoraApi.getSessionMe();
+      if (meRes.ok && meRes.data?.user) {
+        onUserUpdated(meRes.data.user);
       }
     } finally {
       setBusy(null);
@@ -317,13 +321,17 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
   };
 
   const handleClearVault = async () => {
+    setErrorMsg(null);
+    setInfoMsg(null);
     setBusy('clear-vault');
     try {
       const res = await mindoraApi.resetWorkspace(false);
-      if (res.ok && res.data) {
-        onWorkspaceCleared?.(res.data);
-        setInfoMsg('Vault cleared. All thought boxes are now empty.');
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.error || 'Could not clear vault.');
+        return;
       }
+      onWorkspaceCleared?.(res.data);
+      setInfoMsg('Vault cleared. All thought boxes are now empty.');
     } finally {
       setBusy(null);
     }
@@ -626,7 +634,7 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
 
                 <div data-enter-stagger className="flex flex-wrap gap-2 pt-1">
                   <a
-                    href="/api/workspace/export"
+                    href={buildApiUrl('/api/workspace/export')}
                     download="mindora-context-export.json"
                     className="flex-1 inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e5e5e5] bg-white px-3 text-[13px] font-medium text-[#030712] shadow-xs hover:bg-[#f9fafb]"
                   >

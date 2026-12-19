@@ -88,23 +88,47 @@ export function validateMemoryCreate(raw: unknown): ValidationResult<{
   return { ok: true, value: { content: obj.content.trim(), category: cat } };
 }
 
-export function validateMemoryPatch(raw: unknown): ValidationResult<{ content: string }> {
+export function validateMemoryPatch(raw: unknown): ValidationResult<{
+  content?: string;
+  linkedIntentionId?: string | null;
+}> {
   if (!raw || typeof raw !== 'object') {
     return { ok: false, error: 'Invalid request body.' };
   }
   const obj = raw as Record<string, unknown>;
-  if (typeof obj.content !== 'string' || obj.content.trim().length < 3) {
-    return { ok: false, error: 'Memory content must be at least 3 characters.' };
+  const out: { content?: string; linkedIntentionId?: string | null } = {};
+
+  if (obj.content !== undefined) {
+    if (typeof obj.content !== 'string' || obj.content.trim().length < 3) {
+      return { ok: false, error: 'Memory content must be at least 3 characters.' };
+    }
+    if (obj.content.trim().length > 2000) {
+      return { ok: false, error: 'Memory content must be 2000 characters or fewer.' };
+    }
+    out.content = obj.content.trim();
   }
-  if (obj.content.trim().length > 2000) {
-    return { ok: false, error: 'Memory content must be 2000 characters or fewer.' };
+
+  if (obj.linkedIntentionId !== undefined) {
+    if (obj.linkedIntentionId === null || obj.linkedIntentionId === '') {
+      out.linkedIntentionId = null;
+    } else if (typeof obj.linkedIntentionId === 'string') {
+      out.linkedIntentionId = obj.linkedIntentionId.trim().slice(0, 120);
+    } else {
+      return { ok: false, error: 'linkedIntentionId must be a string or null.' };
+    }
   }
-  return { ok: true, value: { content: obj.content.trim() } };
+
+  if (out.content === undefined && out.linkedIntentionId === undefined) {
+    return { ok: false, error: 'Provide content or linkedIntentionId to update.' };
+  }
+
+  return { ok: true, value: out };
 }
 
 export function validateIntentionCreate(raw: unknown): ValidationResult<{
   title: string;
   targetWindow: string;
+  linkedMemoryId?: string;
 }> {
   if (!raw || typeof raw !== 'object') {
     return { ok: false, error: 'Invalid request body.' };
@@ -120,7 +144,11 @@ export function validateIntentionCreate(raw: unknown): ValidationResult<{
     typeof obj.targetWindow === 'string' && obj.targetWindow.trim()
       ? obj.targetWindow.trim().slice(0, 80)
       : 'Ongoing';
-  return { ok: true, value: { title: obj.title.trim(), targetWindow } };
+  const linkedMemoryId =
+    typeof obj.linkedMemoryId === 'string' && obj.linkedMemoryId.trim()
+      ? obj.linkedMemoryId.trim().slice(0, 120)
+      : undefined;
+  return { ok: true, value: { title: obj.title.trim(), targetWindow, linkedMemoryId } };
 }
 
 export function validateIntentionPatch(raw: unknown): ValidationResult<{

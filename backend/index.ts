@@ -5,54 +5,76 @@ import express from 'express';
 import { createMindoraApp } from './app.ts';
 import { getSharedDatabase } from './db.ts';
 
+const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
+
 // Load local secrets cleanly if present
-dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
-dotenv.config({ path: path.resolve(process.cwd(), '.env') });
+dotenv.config({ path: path.resolve(PROJECT_ROOT, '.env.local') });
+dotenv.config({ path: path.resolve(PROJECT_ROOT, '.env') });
 
 const database = getSharedDatabase();
 const app = createMindoraApp(database);
 
 const serveStatic =
   process.argv.includes('--serve') || process.env.NODE_ENV === 'production';
-const distDir = path.resolve(process.cwd(), 'dist');
+const distDir = path.resolve(PROJECT_ROOT, 'dist');
 
 if (serveStatic && fs.existsSync(distDir)) {
   app.use(express.static(distDir));
-  app.get('*', (_req, res) => {
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) {
+      next();
+      return;
+    }
     res.sendFile(path.join(distDir, 'index.html'));
+  });
+} else if (serveStatic) {
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) {
+      next();
+      return;
+    }
+    res
+      .status(503)
+      .send('Mindora frontend build (dist/) not found. Run "npm run build" before starting.');
   });
 }
 
 // Periodically purge expired sessions & passkey challenges
 const cleanupTimer = setInterval(() => {
-  try {
-    const nowIso = new Date().toISOString();
-    database.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowIso);
-    database.db.prepare('DELETE FROM passkey_challenges WHERE expires_at <= ?').run(nowIso);
-  } catch {
+  void database.purgeExpiredAuthTokens().catch(() => {
     // Ignore transient cleanup error
-  }
+  });
 }, 15 * 60 * 1000);
 cleanupTimer.unref?.();
 
 const PORT = Number(process.env.PORT || (serveStatic ? 3000 : 3001));
 const HOST = process.env.HOST || '0.0.0.0';
 
-const server = app.listen(PORT, HOST, () => {
-  console.log(
-    `[Mindora Backend] Listening on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (${
-      serveStatic ? 'full-stack production' : 'API server'
-    })`
-  );
-});
+async function startServer() {
+  await database.ready();
 
-const shutdown = () => {
-  clearInterval(cleanupTimer);
-  server.close(() => {
-    database.close();
-    process.exit(0);
+  const server = app.listen(PORT, HOST, () => {
+    console.log(
+      `[Mindora Backend] Listening on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (${
+        serveStatic ? 'full-stack production' : 'API server'
+      }, db=${database.driver})`
+    );
   });
-};
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+  const shutdown = () => {
+    clearInterval(cleanupTimer);
+    server.close(() => {
+      void database.close().finally(() => {
+        process.exit(0);
+      });
+    });
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+startServer().catch((err) => {
+  console.error('[Mindora Backend] Failed to initialize database or start server:', err);
+  process.exit(1);
+});

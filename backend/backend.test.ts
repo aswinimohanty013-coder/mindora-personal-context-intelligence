@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
 import { createMindoraApp } from './app.ts';
-import { MindoraDatabase } from './db.ts';
+import { convertPlaceholdersToPg, MindoraDatabase } from './db.ts';
 
 interface StartedServer {
   baseUrl: string;
@@ -13,6 +13,7 @@ interface StartedServer {
 
 async function startTestServer(): Promise<StartedServer> {
   const db = new MindoraDatabase(':memory:');
+  await db.ready();
   const app = createMindoraApp(db);
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
@@ -28,7 +29,7 @@ async function startTestServer(): Promise<StartedServer> {
     db,
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      db.close();
+      await db.close();
     },
   };
 }
@@ -736,6 +737,66 @@ test('CSRF origin guard, filtered memories, house growth API, profile rotation, 
 
     const afterErase = await fetch(`${srv.baseUrl}/api/workspace`, { headers: { Cookie: cookie2 } });
     assert.equal(afterErase.status, 401);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('convertPlaceholdersToPg translates SQLite placeholders safely and ignores literals', () => {
+  const sql = `SELECT * FROM users WHERE email = ? AND note = 'why?' AND id = ?`;
+  assert.equal(
+    convertPlaceholdersToPg(sql),
+    `SELECT * FROM users WHERE email = $1 AND note = 'why?' AND id = $2`
+  );
+});
+
+test('promoting a goal memory to an intention persists linkedIntentionId in database', async () => {
+  const srv = await startTestServer();
+  try {
+    const reg = await fetch(`${srv.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'promote@mindora.app',
+        password: 'PromotePassword123!',
+        name: 'Goal Promoter',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    const cookie = extractCookie(reg.headers.get('set-cookie'));
+
+    const memRes = await fetch(`${srv.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        content: 'Ship PostgreSQL dual-engine support before Friday.',
+        category: 'goal',
+      }),
+    });
+    assert.equal(memRes.status, 201);
+    const memBody = (await memRes.json()) as { memory: { id: string } };
+
+    const intRes = await fetch(`${srv.baseUrl}/api/intentions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        title: 'Ship PostgreSQL dual-engine support before Friday.',
+        targetWindow: 'Next 30 days',
+        linkedMemoryId: memBody.memory.id,
+      }),
+    });
+    assert.equal(intRes.status, 201);
+    const intBody = (await intRes.json()) as { intention: { id: string } };
+
+    const wsRes = await fetch(`${srv.baseUrl}/api/workspace`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(wsRes.status, 200);
+    const ws = (await wsRes.json()) as {
+      memories: Array<{ id: string; linkedIntentionId?: string }>;
+    };
+    const stored = ws.memories.find((m) => m.id === memBody.memory.id);
+    assert.equal(stored?.linkedIntentionId, intBody.intention.id);
   } finally {
     await srv.close();
   }

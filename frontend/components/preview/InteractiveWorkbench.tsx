@@ -14,18 +14,9 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
-import {
-  INITIAL_CHECKINS,
-  INITIAL_INTENTIONS,
-  INITIAL_MEMORIES,
-} from '../../data/mindoraBlueprint';
 import { mindoraApi } from '../../lib/apiClient';
 import {
   computeWeeklyReview,
-  createUniqueId,
-  detectContradiction,
-  extractEntitiesFromText,
-  extractStructuredCapture,
   queryContextualAI,
 } from '../../lib/contextEngine';
 import { handleTabListKeyDown } from '../../lib/tabNavigation';
@@ -151,6 +142,8 @@ export function InteractiveWorkbench({
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
   const [editMemoryDraft, setEditMemoryDraft] = useState('');
   const [editMemoryError, setEditMemoryError] = useState('');
+  const [syncError, setSyncError] = useState('');
+  const [mutating, setMutating] = useState(false);
 
   const effectiveSelectedIntentionId = useMemo(() => {
     if (intentions.some((i) => i.id === selectedIntentionId)) {
@@ -206,6 +199,7 @@ export function InteractiveWorkbench({
     setEditingMemoryId(null);
     setEditMemoryDraft('');
     setEditMemoryError('');
+    setSyncError('');
     setSearchQuery('');
     setRemoteAiResult(null);
     if (isAuthenticated) {
@@ -286,7 +280,7 @@ export function InteractiveWorkbench({
     }
   };
 
-  const handleCaptureSubmit = (e: React.FormEvent) => {
+  const handleCaptureSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAuthenticated) {
       setCaptureError('Sign in required — you cannot save thoughts before signing in.');
@@ -297,69 +291,57 @@ export function InteractiveWorkbench({
       setCaptureError('Please enter at least 5 characters so Mindora can extract context.');
       return;
     }
+    if (mutating) return;
     const content = captureText.trim();
     const category = captureCategory;
     setCaptureError('');
     setDictationNotice('');
-    const today = new Date().toISOString().slice(0, 10);
-    const created = extractStructuredCapture(
-      content,
-      category,
-      intentions,
-      today
-    );
-    setMemories((prev) => [created, ...prev]);
-    setLastCaptured(created);
-    setCaptureText('');
-
-    if (isAuthenticated) {
-      void mindoraApi.createMemory(content, category).then((res) => {
-        if (res.ok && res.data?.memory) {
-          const srvMem = res.data.memory;
-          setMemories((prev) => prev.map((m) => (m.id === created.id ? srvMem : m)));
-          setLastCaptured((prev) => (prev?.id === created.id ? srvMem : prev));
-        }
-      });
+    setSyncError('');
+    setMutating(true);
+    try {
+      const res = await mindoraApi.createMemory(content, category);
+      if (!res.ok || !res.data?.memory) {
+        setCaptureError(res.error || 'Could not save thought to your database.');
+        if (res.status === 401) onRequireAuth?.();
+        return;
+      }
+      const srvMem = res.data.memory;
+      setMemories((prev) => [srvMem, ...prev]);
+      setLastCaptured(srvMem);
+      setCaptureText('');
+    } finally {
+      setMutating(false);
     }
   };
 
-  const handlePromoteGoalToIntention = (mem: MemoryRecord) => {
+  const handlePromoteGoalToIntention = async (mem: MemoryRecord) => {
     if (!isAuthenticated) {
       setCaptureError('Sign in required — please sign in first before saving intentions.');
       onRequireAuth?.();
       return;
     }
-    const today = new Date().toISOString().slice(0, 10);
-    const newIntention: IntentionRecord = {
-      id: createUniqueId('int'),
-      title: mem.content,
-      targetWindow: 'Next 30 days',
-      createdAt: today,
-      status: 'active',
-      whatActuallyHappened: 'Captured as a new intention; no check-ins logged yet.',
-      whatChanged: 'Log your first progress check-in in Intention Tracker.',
-    };
-    setIntentions((prev) => [newIntention, ...prev]);
-    setMemories((prev) =>
-      prev.map((m) => (m.id === mem.id ? { ...m, linkedIntentionId: newIntention.id } : m))
-    );
-    setLastCaptured((prev) =>
-      prev?.id === mem.id ? { ...prev, linkedIntentionId: newIntention.id } : prev
-    );
-    setSelectedIntentionId(newIntention.id);
-    onTabChange('intentions');
-
-    if (isAuthenticated) {
-      void mindoraApi.createIntention(mem.content, 'Next 30 days').then((res) => {
-        if (res.ok && res.data?.intention) {
-          const srvInt = res.data.intention;
-          setIntentions((prev) => prev.map((i) => (i.id === newIntention.id ? srvInt : i)));
-          setMemories((prev) =>
-            prev.map((m) => (m.id === mem.id ? { ...m, linkedIntentionId: srvInt.id } : m))
-          );
-          setSelectedIntentionId(srvInt.id);
-        }
-      });
+    if (mutating) return;
+    setSyncError('');
+    setMutating(true);
+    try {
+      const res = await mindoraApi.createIntention(mem.content, 'Next 30 days', mem.id);
+      if (!res.ok || !res.data?.intention) {
+        setCaptureError(res.error || 'Could not save intention to your database.');
+        if (res.status === 401) onRequireAuth?.();
+        return;
+      }
+      const srvInt = res.data.intention;
+      setIntentions((prev) => [srvInt, ...prev]);
+      setMemories((prev) =>
+        prev.map((m) => (m.id === mem.id ? { ...m, linkedIntentionId: srvInt.id } : m))
+      );
+      setLastCaptured((prev) =>
+        prev?.id === mem.id ? { ...prev, linkedIntentionId: srvInt.id } : prev
+      );
+      setSelectedIntentionId(srvInt.id);
+      onTabChange('intentions');
+    } finally {
+      setMutating(false);
     }
   };
 
@@ -375,7 +357,7 @@ export function InteractiveWorkbench({
     void triggerRemoteAiQuery(trimmedQ);
   };
 
-  const handleAddCheckIn = (e: React.FormEvent) => {
+  const handleAddCheckIn = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAuthenticated) {
       setCheckInError('Sign in required — please sign in before logging a check-in.');
@@ -388,52 +370,34 @@ export function InteractiveWorkbench({
       return;
     }
     setCheckInError('');
+    setSyncError('');
     const target = intentions.find((i) => i.id === effectiveSelectedIntentionId);
     if (!target) {
       setCheckInError('Create or select an intention before logging a check-in.');
       return;
     }
-
-    const tension = detectContradiction(target, trimmedNote);
-    const today = new Date().toISOString().slice(0, 10);
-    const newEntry: CheckInEntry = {
-      id: createUniqueId('chk'),
-      intentionId: target.id,
-      note: trimmedNote,
-      date: today,
-      outcomeType: tension.outcomeType,
-    };
-
-    setCheckIns((prev) => [newEntry, ...prev]);
-    setIntentions((prev) =>
-      prev.map((item) =>
-        item.id === target.id
-          ? {
-              ...item,
-              status: tension.suggestedStatus,
-              whatActuallyHappened: trimmedNote,
-              whatChanged: tension.summary,
-            }
-          : item
-      )
-    );
-    setCheckInNotice(tension.summary);
-    setCheckInNote('');
-
-    if (isAuthenticated) {
-      void mindoraApi.createCheckIn(target.id, trimmedNote).then((res) => {
-        if (res.ok && res.data) {
-          const { checkIn: srvChk, updatedIntention: srvInt } = res.data;
-          setCheckIns((prev) => prev.map((c) => (c.id === newEntry.id ? srvChk : c)));
-          setIntentions((prev) =>
-            prev.map((item) => (item.id === target.id ? srvInt : item))
-          );
-        }
-      });
+    if (mutating) return;
+    setMutating(true);
+    try {
+      const res = await mindoraApi.createCheckIn(target.id, trimmedNote);
+      if (!res.ok || !res.data) {
+        setCheckInError(res.error || 'Could not record check-in in database.');
+        if (res.status === 401) onRequireAuth?.();
+        return;
+      }
+      const { checkIn: srvChk, tensionSummary, updatedIntention: srvInt } = res.data;
+      setCheckIns((prev) => [srvChk, ...prev]);
+      setIntentions((prev) =>
+        prev.map((item) => (item.id === target.id ? srvInt : item))
+      );
+      setCheckInNotice(tensionSummary);
+      setCheckInNote('');
+    } finally {
+      setMutating(false);
     }
   };
 
-  const handleCreateIntention = (e: React.FormEvent) => {
+  const handleCreateIntention = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAuthenticated) {
       setNewIntentionError('Sign in required — please sign in before saving an intention.');
@@ -445,57 +409,71 @@ export function InteractiveWorkbench({
       setNewIntentionError('Enter at least 5 characters for your intention.');
       return;
     }
+    if (mutating) return;
     const targetWindow = newIntentionWindow.trim() || 'Ongoing';
     setNewIntentionError('');
-    const today = new Date().toISOString().slice(0, 10);
-    const created: IntentionRecord = {
-      id: createUniqueId('int'),
-      title: trimmedTitle,
-      targetWindow,
-      createdAt: today,
-      status: 'active',
-      whatActuallyHappened: 'Intention declared; awaiting first progress check-in.',
-      whatChanged: 'Log an update below once work begins.',
-    };
-    setIntentions((prev) => [created, ...prev]);
-    setSelectedIntentionId(created.id);
-    setNewIntentionTitle('');
-    setNewIntentionWindow('Next 30 days');
-    setShowNewIntention(false);
-
-    if (isAuthenticated) {
-      void mindoraApi.createIntention(trimmedTitle, targetWindow).then((res) => {
-        if (res.ok && res.data?.intention) {
-          const srvInt = res.data.intention;
-          setIntentions((prev) => prev.map((i) => (i.id === created.id ? srvInt : i)));
-          setSelectedIntentionId(srvInt.id);
-        }
-      });
+    setSyncError('');
+    setMutating(true);
+    try {
+      const res = await mindoraApi.createIntention(trimmedTitle, targetWindow);
+      if (!res.ok || !res.data?.intention) {
+        setNewIntentionError(res.error || 'Could not save intention to database.');
+        if (res.status === 401) onRequireAuth?.();
+        return;
+      }
+      const srvInt = res.data.intention;
+      setIntentions((prev) => [srvInt, ...prev]);
+      setSelectedIntentionId(srvInt.id);
+      setNewIntentionTitle('');
+      setNewIntentionWindow('Next 30 days');
+      setShowNewIntention(false);
+    } finally {
+      setMutating(false);
     }
   };
 
-  const handleUpdateIntentionStatus = (id: string, status: IntentionStatus) => {
+  const handleUpdateIntentionStatus = async (id: string, status: IntentionStatus) => {
     if (!isAuthenticated) {
       onRequireAuth?.();
       return;
     }
+    setSyncError('');
+    const prevSnapshot = intentions;
     setIntentions((prev) =>
       prev.map((item) => (item.id === id ? { ...item, status } : item))
     );
-    void mindoraApi.updateIntentionStatus(id, status);
+    const res = await mindoraApi.updateIntentionStatus(id, status);
+    if (!res.ok) {
+      setIntentions(prevSnapshot);
+      setSyncError(res.error || 'Could not update intention status.');
+      if (res.status === 401) onRequireAuth?.();
+    } else if (res.data?.intention) {
+      setIntentions((prev) =>
+        prev.map((item) => (item.id === id ? res.data!.intention : item))
+      );
+    }
   };
 
-  const handleDeleteIntention = (id: string) => {
+  const handleDeleteIntention = async (id: string) => {
     if (!isAuthenticated) {
       onRequireAuth?.();
+      return;
+    }
+    setSyncError('');
+    const res = await mindoraApi.deleteIntention(id);
+    if (!res.ok) {
+      setSyncError(res.error || 'Could not delete intention.');
+      if (res.status === 401) onRequireAuth?.();
       return;
     }
     setIntentions((prev) => prev.filter((item) => item.id !== id));
     setCheckIns((prev) => prev.filter((c) => c.intentionId !== id));
-    void mindoraApi.deleteIntention(id);
+    setMemories((prev) =>
+      prev.map((m) => (m.linkedIntentionId === id ? { ...m, linkedIntentionId: undefined } : m))
+    );
   };
 
-  const handleSaveMemoryEdit = (id: string) => {
+  const handleSaveMemoryEdit = async (id: string) => {
     if (!isAuthenticated) {
       setEditMemoryError('Sign in required before saving memory edits.');
       onRequireAuth?.();
@@ -506,42 +484,38 @@ export function InteractiveWorkbench({
       setEditMemoryError('Memory content must be at least 3 characters.');
       return;
     }
+    if (mutating) return;
     setEditMemoryError('');
-    const updatedEntities = extractEntitiesFromText(trimmed);
-    setMemories((prev) =>
-      prev.map((m) =>
-        m.id === id
-          ? {
-              ...m,
-              content: trimmed,
-              entities: updatedEntities,
-              correctedByUser: true,
-            }
-          : m
-      )
-    );
-    if (lastCaptured?.id === id) {
-      setLastCaptured((prev) =>
-        prev
-          ? {
-              ...prev,
-              content: trimmed,
-              entities: updatedEntities,
-              correctedByUser: true,
-            }
-          : null
-      );
-    }
-    setEditingMemoryId(null);
-
-    if (isAuthenticated) {
-      void mindoraApi.updateMemory(id, trimmed);
+    setSyncError('');
+    setMutating(true);
+    try {
+      const res = await mindoraApi.updateMemory(id, trimmed);
+      if (!res.ok || !res.data?.memory) {
+        setEditMemoryError(res.error || 'Could not save memory edit.');
+        if (res.status === 401) onRequireAuth?.();
+        return;
+      }
+      const srvMem = res.data.memory;
+      setMemories((prev) => prev.map((m) => (m.id === id ? srvMem : m)));
+      if (lastCaptured?.id === id) {
+        setLastCaptured(srvMem);
+      }
+      setEditingMemoryId(null);
+    } finally {
+      setMutating(false);
     }
   };
 
-  const handleDeleteMemory = (id: string) => {
+  const handleDeleteMemory = async (id: string) => {
     if (!isAuthenticated) {
       onRequireAuth?.();
+      return;
+    }
+    setSyncError('');
+    const res = await mindoraApi.deleteMemory(id);
+    if (!res.ok) {
+      setSyncError(res.error || 'Could not delete memory record.');
+      if (res.status === 401) onRequireAuth?.();
       return;
     }
     setMemories((prev) => prev.filter((m) => m.id !== id));
@@ -550,7 +524,6 @@ export function InteractiveWorkbench({
       setEditingMemoryId(null);
       setEditMemoryError('');
     }
-    void mindoraApi.deleteMemory(id);
   };
 
   const handleExportJson = () => {
@@ -566,43 +539,48 @@ export function InteractiveWorkbench({
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleResetDemo = () => {
+  const handleResetDemo = async () => {
     if (!isAuthenticated) {
       onRequireAuth?.();
       return;
     }
-    setMemories(INITIAL_MEMORIES);
-    setIntentions(INITIAL_INTENTIONS);
-    setCheckIns(INITIAL_CHECKINS);
-    setCaptureText('');
-    setCaptureError('');
-    setDictationNotice('');
-    setLastCaptured(null);
-    setAiQuestion('');
-    setSubmittedAiQuestion('');
-    setRemoteAiResult(null);
-    setAiError('');
-    setSelectedIntentionId(INITIAL_INTENTIONS[0]?.id ?? '');
-    setCheckInNote('');
-    setCheckInError('');
-    setCheckInNotice('');
-    setShowNewIntention(false);
-    setNewIntentionTitle('');
-    setNewIntentionError('');
-    setSearchQuery('');
-    setControlCategory('all');
-    setEditingMemoryId(null);
-    setEditMemoryDraft('');
-    setEditMemoryError('');
-    clearWorkbenchState();
-
-    void mindoraApi.resetWorkspace(true).then((res) => {
-      if (res.ok && res.data) {
-        setMemories(res.data.memories);
-        setIntentions(res.data.intentions);
-        setCheckIns(res.data.checkIns);
+    if (mutating) return;
+    setSyncError('');
+    setMutating(true);
+    try {
+      const res = await mindoraApi.resetWorkspace(true);
+      if (!res.ok || !res.data) {
+        setSyncError(res.error || 'Could not restore sample records.');
+        if (res.status === 401) onRequireAuth?.();
+        return;
       }
-    });
+      setMemories(res.data.memories);
+      setIntentions(res.data.intentions);
+      setCheckIns(res.data.checkIns);
+      setCaptureText('');
+      setCaptureError('');
+      setDictationNotice('');
+      setLastCaptured(null);
+      setAiQuestion('');
+      setSubmittedAiQuestion('');
+      setRemoteAiResult(null);
+      setAiError('');
+      setSelectedIntentionId(res.data.intentions[0]?.id ?? '');
+      setCheckInNote('');
+      setCheckInError('');
+      setCheckInNotice('');
+      setShowNewIntention(false);
+      setNewIntentionTitle('');
+      setNewIntentionError('');
+      setSearchQuery('');
+      setControlCategory('all');
+      setEditingMemoryId(null);
+      setEditMemoryDraft('');
+      setEditMemoryError('');
+      clearWorkbenchState();
+    } finally {
+      setMutating(false);
+    }
   };
 
   return (
@@ -692,6 +670,21 @@ export function InteractiveWorkbench({
             role="tabpanel"
             aria-label={WORKBENCH_TABS.find((t) => t.id === activeTab)?.label}
           >
+            {syncError && (
+              <div
+                role="alert"
+                className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-[#B85D3B]/45 bg-[#B85D3B]/10 px-4 py-2.5 text-xs text-[#8D381B]"
+              >
+                <span>{syncError}</span>
+                <button
+                  type="button"
+                  onClick={() => setSyncError('')}
+                  className="font-mono text-[11px] underline underline-offset-2"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
             {!isAuthenticated && (
               <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#B85D3B]/35 bg-[#EFE2C2]/90 px-4 py-3 text-xs text-[#2A1C12]">
                 <span className="inline-flex items-center gap-2 font-medium text-[#5A3418]">

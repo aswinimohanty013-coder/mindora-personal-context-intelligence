@@ -73,6 +73,12 @@ export default function App() {
         if (res.ok && res.data?.memory) {
           const srvMem = res.data.memory;
           setMemories((prev) => prev.map((m) => (m.id === created.id ? srvMem : m)));
+        } else {
+          setMemories((prev) => prev.filter((m) => m.id !== created.id));
+          if (res.status === 401) {
+            setCurrentUser(null);
+            setAuthModalOpen(true);
+          }
         }
       });
     },
