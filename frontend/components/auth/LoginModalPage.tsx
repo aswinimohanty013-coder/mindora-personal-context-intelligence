@@ -11,12 +11,14 @@ import {
   Mail,
   ShieldCheck,
   Sparkles,
+  Trash2,
   User as UserIcon,
   X,
 } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AuthUser,
+  EnrolledPasskey,
   mindoraApi,
   ServerWorkspacePayload,
 } from '../../lib/apiClient';
@@ -69,6 +71,7 @@ interface LoginModalPageProps {
   stageName: string;
   onAuthSuccess: (user: AuthUser, workspace: ServerWorkspacePayload) => void;
   onUserUpdated: (user: AuthUser) => void;
+  onWorkspaceCleared?: (workspace: ServerWorkspacePayload) => void;
   onSignedOut: () => void;
 }
 
@@ -81,6 +84,7 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
   stageName,
   onAuthSuccess,
   onUserUpdated,
+  onWorkspaceCleared,
   onSignedOut,
 }) => {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
@@ -88,9 +92,9 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [remember, setRemember] = useState(true);
-  const [importGuest, setImportGuest] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [passkeyLabel, setPasskeyLabel] = useState('Mac / Windows Hello Key');
+  const [enrolledPasskeys, setEnrolledPasskeys] = useState<EnrolledPasskey[]>([]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -106,6 +110,17 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
     if (!isOpen) return;
     setErrorMsg(null);
     setInfoMsg(null);
+    setPassword('');
+
+    if (currentUser) {
+      void mindoraApi.getPasskeys().then((res) => {
+        if (res.ok && res.data) {
+          setEnrolledPasskeys(res.data.passkeys);
+        }
+      });
+    } else {
+      setEnrolledPasskeys([]);
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -115,7 +130,7 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, currentUser, onClose]);
 
   // GSAP 3D mouse parallax + WAAPI staggered entrance when opened
   useEffect(() => {
@@ -218,7 +233,6 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
               password,
               name: name.trim() || undefined,
               remember,
-              guestWorkspace: importGuest ? guestWorkspace : undefined,
             })
           : await mindoraApi.login({
               identity: email.trim(),
@@ -231,6 +245,7 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
         return;
       }
 
+      setPassword('');
       onAuthSuccess(res.data.user, res.data.workspace);
       onClose();
     } finally {
@@ -251,6 +266,7 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
         );
         return;
       }
+      setPassword('');
       onAuthSuccess(res.data.user, res.data.workspace);
       onClose();
     } finally {
@@ -268,11 +284,46 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
         setErrorMsg(res.error || 'Passkey enrollment did not finish.');
         return;
       }
-      const meRes = await mindoraApi.getSessionMe();
+      const [meRes, pkRes] = await Promise.all([
+        mindoraApi.getSessionMe(),
+        mindoraApi.getPasskeys(),
+      ]);
       if (meRes.ok && meRes.data?.user) {
         onUserUpdated(meRes.data.user);
       }
+      if (pkRes.ok && pkRes.data) {
+        setEnrolledPasskeys(pkRes.data.passkeys);
+      }
       setInfoMsg(`Passkey "${res.data?.label || passkeyLabel}" verified and bound to this device.`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRevokePasskey = async (id: string) => {
+    setBusy(`del-pk-${id}`);
+    try {
+      const res = await mindoraApi.deletePasskey(id);
+      if (res.ok) {
+        setEnrolledPasskeys((prev) => prev.filter((p) => p.id !== id));
+        const meRes = await mindoraApi.getSessionMe();
+        if (meRes.ok && meRes.data?.user) {
+          onUserUpdated(meRes.data.user);
+        }
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleClearVault = async () => {
+    setBusy('clear-vault');
+    try {
+      const res = await mindoraApi.resetWorkspace(false);
+      if (res.ok && res.data) {
+        onWorkspaceCleared?.(res.data);
+        setInfoMsg('Vault cleared. All thought boxes are now empty.');
+      }
     } finally {
       setBusy(null);
     }
@@ -546,20 +597,55 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
                   </button>
                 </div>
 
-                <div data-enter-stagger className="flex flex-wrap gap-2.5 pt-1">
+                {enrolledPasskeys.length > 0 && (
+                  <div data-enter-stagger className="rounded-xl border border-[#e5e5e5] p-3.5 space-y-2">
+                    <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-[#6b7280]">
+                      Enrolled Device Passkeys ({enrolledPasskeys.length})
+                    </p>
+                    <ul className="divide-y divide-[#f3f4f6]">
+                      {enrolledPasskeys.map((pk) => (
+                        <li key={pk.id} className="flex items-center justify-between gap-2 py-2 text-[12.5px]">
+                          <div className="min-w-0">
+                            <p className="font-medium text-[#030712] truncate">{pk.label}</p>
+                            <p className="text-[11px] text-[#6b7280]">Added {pk.createdAt.slice(0, 10)}</p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => handleRevokePasskey(pk.id)}
+                            aria-label={`Remove passkey ${pk.label}`}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#6b7280] hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div data-enter-stagger className="flex flex-wrap gap-2 pt-1">
                   <a
                     href="/api/workspace/export"
                     download="mindora-context-export.json"
-                    className="flex-1 inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e5e5e5] bg-white px-4 text-[13.5px] font-medium text-[#030712] shadow-xs hover:bg-[#f9fafb]"
+                    className="flex-1 inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e5e5e5] bg-white px-3 text-[13px] font-medium text-[#030712] shadow-xs hover:bg-[#f9fafb]"
                   >
                     <Download className="h-4 w-4" />
-                    <span>Export SQLite JSON</span>
+                    <span>Export JSON</span>
                   </a>
                   <button
                     type="button"
                     disabled={busy !== null}
+                    onClick={handleClearVault}
+                    className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-[#e5e5e5] bg-white px-3 text-[13px] font-medium text-[#030712] hover:bg-[#f9fafb] cursor-pointer"
+                  >
+                    <span>Empty Vault</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
                     onClick={handleLogout}
-                    className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e5e5e5] bg-white px-4 text-[13.5px] font-medium text-red-700 hover:bg-red-50 cursor-pointer"
+                    className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-[#e5e5e5] bg-white px-3 text-[13px] font-medium text-red-700 hover:bg-red-50 cursor-pointer"
                   >
                     <LogOut className="h-4 w-4" />
                     <span>{busy === 'logout' ? 'Signing out…' : 'Sign out'}</span>
@@ -716,22 +802,13 @@ export const LoginModalPage: React.FC<LoginModalPageProps> = ({
                     )}
                   </div>
 
-                  {mode === 'signup' && guestWorkspace.memories.length > 0 && (
-                    <label
+                  {mode === 'signup' && (
+                    <p
                       data-enter-stagger
-                      className="flex items-start gap-2.5 rounded-lg border border-[#e5e5e5] bg-[#f9fafb] p-3 text-[12.5px] text-[#374151] cursor-pointer"
+                      className="rounded-lg border border-[#e5e5e5] bg-[#f9fafb] px-3 py-2.5 text-[12.5px] text-[#4a4d54]"
                     >
-                      <input
-                        type="checkbox"
-                        checked={importGuest}
-                        onChange={(e) => setImportGuest(e.target.checked)}
-                        className="mt-0.5 accent-[#030712]"
-                      />
-                      <span>
-                        Carry over my current hall notes ({guestWorkspace.memories.length} memories ·{' '}
-                        {guestWorkspace.intentions.length} intentions) into this private database.
-                      </span>
-                    </label>
+                      Your personal Mindora vault opens clean with empty thought boxes — fill in your thoughts once signed in.
+                    </p>
                   )}
 
                   <div data-enter-stagger className="pt-1">

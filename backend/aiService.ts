@@ -1,10 +1,10 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { queryContextualAI } from '../src/lib/contextEngine.ts';
+import { queryContextualAI } from '../frontend/lib/contextEngine.ts';
 import type {
   ContextualQueryResult,
   IntentionRecord,
   MemoryRecord,
-} from '../src/types/mindora.ts';
+} from '../frontend/types/mindora.ts';
 
 export interface GroundedAiResponse extends ContextualQueryResult {
   provider: 'gemini-2.5-flash' | 'local-context-engine';

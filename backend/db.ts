@@ -5,7 +5,7 @@ import {
   INITIAL_CHECKINS,
   INITIAL_INTENTIONS,
   INITIAL_MEMORIES,
-} from '../src/data/mindoraBlueprint.ts';
+} from '../frontend/data/mindoraBlueprint.ts';
 
 export class MindoraDatabase {
   public readonly db: DatabaseSync;
@@ -156,6 +156,10 @@ export class MindoraDatabase {
         created_at TEXT NOT NULL,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
       ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_ai_audit_user_created ON ai_audit_logs(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_intentions_user_updated ON intentions(user_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger_pins(user_id);
     `);
   }
 
@@ -173,6 +177,15 @@ export class MindoraDatabase {
       }
       throw error;
     }
+  }
+
+  public clearUserWorkspace(userId: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM check_ins WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM memories WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM intentions WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM ledger_pins WHERE user_id = ?').run(userId);
+    });
   }
 
   public seedDefaultWorkspace(userId: string): void {

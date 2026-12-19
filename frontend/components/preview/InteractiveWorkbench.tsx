@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
-import type { GroundedAiResponse } from '../../../server/aiService';
+import type { GroundedAiResponse } from '../../../backend/aiService';
 import {
   Check,
   Download,
+  Lock,
   Mic,
   MicOff,
   Pencil,
@@ -49,6 +50,8 @@ interface InteractiveWorkbenchProps {
   checkIns: CheckInEntry[];
   setCheckIns: Dispatch<SetStateAction<CheckInEntry[]>>;
   isAuthenticated?: boolean;
+  authSessionKey?: string;
+  onRequireAuth?: () => void;
 }
 
 const WORKBENCH_TABS: Array<{ id: WorkbenchTab; label: string }> = [
@@ -110,6 +113,8 @@ export function InteractiveWorkbench({
   checkIns,
   setCheckIns,
   isAuthenticated = false,
+  authSessionKey = 'guest',
+  onRequireAuth,
 }: InteractiveWorkbenchProps) {
   // Capture form state
   const [captureText, setCaptureText] = useState('');
@@ -185,6 +190,31 @@ export function InteractiveWorkbench({
     };
   }, []);
 
+  // After sign-in or session transition, empty all thought/note/intention fill-up boxes cleanly
+  useEffect(() => {
+    setCaptureText('');
+    setCaptureError('');
+    setDictationNotice('');
+    setLastCaptured(null);
+    setCheckInNote('');
+    setCheckInError('');
+    setCheckInNotice('');
+    setNewIntentionTitle('');
+    setNewIntentionWindow('');
+    setNewIntentionError('');
+    setShowNewIntention(false);
+    setEditingMemoryId(null);
+    setEditMemoryDraft('');
+    setEditMemoryError('');
+    setSearchQuery('');
+    setRemoteAiResult(null);
+    if (isAuthenticated) {
+      setAiQuestion('');
+      setSubmittedAiQuestion('');
+      setAiError('');
+    }
+  }, [authSessionKey, isAuthenticated]);
+
   const weeklyReview = useMemo(
     () => computeWeeklyReview(memories, intentions, checkIns),
     [memories, intentions, checkIns]
@@ -208,6 +238,11 @@ export function InteractiveWorkbench({
   );
 
   const handleToggleDictation = () => {
+    if (!isAuthenticated) {
+      setDictationNotice('Sign in required — please sign in before capturing thoughts.');
+      onRequireAuth?.();
+      return;
+    }
     if (isListening) {
       recognitionRef.current?.stop();
       setIsListening(false);
@@ -253,6 +288,11 @@ export function InteractiveWorkbench({
 
   const handleCaptureSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthenticated) {
+      setCaptureError('Sign in required — you cannot save thoughts before signing in.');
+      onRequireAuth?.();
+      return;
+    }
     if (captureText.trim().length < 5) {
       setCaptureError('Please enter at least 5 characters so Mindora can extract context.');
       return;
@@ -284,6 +324,11 @@ export function InteractiveWorkbench({
   };
 
   const handlePromoteGoalToIntention = (mem: MemoryRecord) => {
+    if (!isAuthenticated) {
+      setCaptureError('Sign in required — please sign in first before saving intentions.');
+      onRequireAuth?.();
+      return;
+    }
     const today = new Date().toISOString().slice(0, 10);
     const newIntention: IntentionRecord = {
       id: createUniqueId('int'),
@@ -332,6 +377,11 @@ export function InteractiveWorkbench({
 
   const handleAddCheckIn = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthenticated) {
+      setCheckInError('Sign in required — please sign in before logging a check-in.');
+      onRequireAuth?.();
+      return;
+    }
     const trimmedNote = checkInNote.trim();
     if (trimmedNote.length < 4) {
       setCheckInError('Write a brief note describing what actually happened.');
@@ -385,6 +435,11 @@ export function InteractiveWorkbench({
 
   const handleCreateIntention = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthenticated) {
+      setNewIntentionError('Sign in required — please sign in before saving an intention.');
+      onRequireAuth?.();
+      return;
+    }
     const trimmedTitle = newIntentionTitle.trim();
     if (trimmedTitle.length < 5) {
       setNewIntentionError('Enter at least 5 characters for your intention.');
@@ -420,15 +475,32 @@ export function InteractiveWorkbench({
   };
 
   const handleUpdateIntentionStatus = (id: string, status: IntentionStatus) => {
+    if (!isAuthenticated) {
+      onRequireAuth?.();
+      return;
+    }
     setIntentions((prev) =>
       prev.map((item) => (item.id === id ? { ...item, status } : item))
     );
-    if (isAuthenticated) {
-      void mindoraApi.updateIntentionStatus(id, status);
+    void mindoraApi.updateIntentionStatus(id, status);
+  };
+
+  const handleDeleteIntention = (id: string) => {
+    if (!isAuthenticated) {
+      onRequireAuth?.();
+      return;
     }
+    setIntentions((prev) => prev.filter((item) => item.id !== id));
+    setCheckIns((prev) => prev.filter((c) => c.intentionId !== id));
+    void mindoraApi.deleteIntention(id);
   };
 
   const handleSaveMemoryEdit = (id: string) => {
+    if (!isAuthenticated) {
+      setEditMemoryError('Sign in required before saving memory edits.');
+      onRequireAuth?.();
+      return;
+    }
     const trimmed = editMemoryDraft.trim();
     if (trimmed.length < 3) {
       setEditMemoryError('Memory content must be at least 3 characters.');
@@ -468,15 +540,17 @@ export function InteractiveWorkbench({
   };
 
   const handleDeleteMemory = (id: string) => {
+    if (!isAuthenticated) {
+      onRequireAuth?.();
+      return;
+    }
     setMemories((prev) => prev.filter((m) => m.id !== id));
     if (lastCaptured?.id === id) setLastCaptured(null);
     if (editingMemoryId === id) {
       setEditingMemoryId(null);
       setEditMemoryError('');
     }
-    if (isAuthenticated) {
-      void mindoraApi.deleteMemory(id);
-    }
+    void mindoraApi.deleteMemory(id);
   };
 
   const handleExportJson = () => {
@@ -493,6 +567,10 @@ export function InteractiveWorkbench({
   };
 
   const handleResetDemo = () => {
+    if (!isAuthenticated) {
+      onRequireAuth?.();
+      return;
+    }
     setMemories(INITIAL_MEMORIES);
     setIntentions(INITIAL_INTENTIONS);
     setCheckIns(INITIAL_CHECKINS);
@@ -500,8 +578,8 @@ export function InteractiveWorkbench({
     setCaptureError('');
     setDictationNotice('');
     setLastCaptured(null);
-    setAiQuestion(SUGGESTED_QUESTIONS[0]);
-    setSubmittedAiQuestion(SUGGESTED_QUESTIONS[0]);
+    setAiQuestion('');
+    setSubmittedAiQuestion('');
     setRemoteAiResult(null);
     setAiError('');
     setSelectedIntentionId(INITIAL_INTENTIONS[0]?.id ?? '');
@@ -518,15 +596,13 @@ export function InteractiveWorkbench({
     setEditMemoryError('');
     clearWorkbenchState();
 
-    if (isAuthenticated) {
-      void mindoraApi.resetWorkspace().then((res) => {
-        if (res.ok && res.data) {
-          setMemories(res.data.memories);
-          setIntentions(res.data.intentions);
-          setCheckIns(res.data.checkIns);
-        }
-      });
-    }
+    void mindoraApi.resetWorkspace(true).then((res) => {
+      if (res.ok && res.data) {
+        setMemories(res.data.memories);
+        setIntentions(res.data.intentions);
+        setCheckIns(res.data.checkIns);
+      }
+    });
   };
 
   return (
@@ -616,6 +692,23 @@ export function InteractiveWorkbench({
             role="tabpanel"
             aria-label={WORKBENCH_TABS.find((t) => t.id === activeTab)?.label}
           >
+            {!isAuthenticated && (
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#B85D3B]/35 bg-[#EFE2C2]/90 px-4 py-3 text-xs text-[#2A1C12]">
+                <span className="inline-flex items-center gap-2 font-medium text-[#5A3418]">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-[#B85D3B]" />
+                  <span>
+                    Preview Mode — Sign in first before saving your thoughts, goals, intentions, or check-ins. After sign in, thought fill-up boxes open clean for your own entries.
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onRequireAuth?.()}
+                  className="btn-atelier btn-atelier-cocoa !min-h-[32px] !px-4 !text-[11px]"
+                >
+                  Sign in to Save
+                </button>
+              </div>
+            )}
             {/* 1. THOUGHT CAPTURE */}
             {activeTab === 'capture' && (
               <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
@@ -691,14 +784,25 @@ export function InteractiveWorkbench({
 
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <p className="text-xs text-[#2A1C12]/65">
-                      Stored locally in your browser · Inspect or delete anytime in Memory Control
+                      {isAuthenticated
+                        ? 'Synced privately to your Mindora vault · Edit or delete anytime'
+                        : 'Sign in required to save thoughts to your private database'}
                     </p>
                     <button
                       type="submit"
                       className="btn-atelier btn-atelier-cocoa !min-h-[38px] !px-4 !text-xs"
                     >
-                      <Plus className="h-3.5 w-3.5" />
-                      Save &amp; Extract Context
+                      {isAuthenticated ? (
+                        <>
+                          <Plus className="h-3.5 w-3.5" />
+                          Save &amp; Extract Context
+                        </>
+                      ) : (
+                        <>
+                          <Lock className="h-3.5 w-3.5" />
+                          Sign in to Save Thought
+                        </>
+                      )}
                     </button>
                   </div>
                 </form>
@@ -998,65 +1102,84 @@ export function InteractiveWorkbench({
                     </form>
                   )}
 
-                  {intentions.map((intent) => (
-                    <div
-                      key={intent.id}
-                      className="rounded-2xl border border-[#5A3418]/18 bg-[#F4E9CF]/55 p-4 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h4 className="font-serif-editorial text-base font-medium text-[#5A3418]">
-                          {intent.title}
-                        </h4>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-[11px] text-[#2A1C12]/65">
-                            {intent.targetWindow}
-                          </span>
-                          <label htmlFor={`status-${intent.id}`} className="sr-only">
-                            Status for {intent.title}
-                          </label>
-                          <select
-                            id={`status-${intent.id}`}
-                            value={intent.status}
-                            onChange={(e) =>
-                              handleUpdateIntentionStatus(
-                                intent.id,
-                                e.target.value as IntentionStatus
-                              )
-                            }
-                            className={`rounded-full border border-[#5A3418]/25 bg-[#FBF4E2] px-2.5 py-0.5 font-mono text-xs capitalize focus:border-[#5A3418] focus:outline-none ${
-                              intent.status === 'stalled' || intent.status === 'shifted'
-                                ? 'text-[#B85D3B]'
-                                : 'text-[#425E3B]'
-                            }`}
-                          >
-                            <option value="active">active</option>
-                            <option value="stalled">stalled</option>
-                            <option value="shifted">shifted</option>
-                            <option value="completed">completed</option>
-                          </select>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 gap-3 border-t border-[#5A3418]/14 pt-3 text-xs sm:grid-cols-2">
-                        <div>
-                          <p className="font-mono text-[10.5px] uppercase text-[#5A3418]/75">
-                            What Actually Happened
-                          </p>
-                          <p className="mt-1 leading-relaxed text-[#2A1C12]">
-                            {intent.whatActuallyHappened}
-                          </p>
-                        </div>
-                        <div>
-                          <p className="font-mono text-[10.5px] uppercase text-[#5A3418]/75">
-                            What Changed / Next
-                          </p>
-                          <p className="mt-1 leading-relaxed text-[#2A1C12]/80">
-                            {intent.whatChanged}
-                          </p>
-                        </div>
-                      </div>
+                  {intentions.length === 0 ? (
+                    <div className="rounded-2xl border border-[#5A3418]/18 bg-[#F4E9CF]/55 p-8 text-center space-y-2">
+                      <p className="font-serif-editorial text-base font-medium text-[#5A3418]">
+                        No intentions saved yet
+                      </p>
+                      <p className="text-xs text-[#2A1C12]/70">
+                        Click New Intention above to set your first target boundary.
+                      </p>
                     </div>
-                  ))}
+                  ) : (
+                    intentions.map((intent) => (
+                      <div
+                        key={intent.id}
+                        className="rounded-2xl border border-[#5A3418]/18 bg-[#F4E9CF]/55 p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h4 className="font-serif-editorial text-base font-medium text-[#5A3418]">
+                            {intent.title}
+                          </h4>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[11px] text-[#2A1C12]/65">
+                              {intent.targetWindow}
+                            </span>
+                            <label htmlFor={`status-${intent.id}`} className="sr-only">
+                              Status for {intent.title}
+                            </label>
+                            <select
+                              id={`status-${intent.id}`}
+                              value={intent.status}
+                              onChange={(e) =>
+                                handleUpdateIntentionStatus(
+                                  intent.id,
+                                  e.target.value as IntentionStatus
+                                )
+                              }
+                              className={`rounded-full border border-[#5A3418]/25 bg-[#FBF4E2] px-2.5 py-0.5 font-mono text-xs capitalize focus:border-[#5A3418] focus:outline-none ${
+                                intent.status === 'stalled' || intent.status === 'shifted'
+                                  ? 'text-[#B85D3B]'
+                                  : 'text-[#425E3B]'
+                              }`}
+                            >
+                              <option value="active">active</option>
+                              <option value="stalled">stalled</option>
+                              <option value="shifted">shifted</option>
+                              <option value="completed">completed</option>
+                            </select>
+                            <button
+                              type="button"
+                              aria-label={`Delete intention ${intent.title}`}
+                              onClick={() => handleDeleteIntention(intent.id)}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[#5A3418]/70 hover:bg-[#B85D3B]/15 hover:text-[#B85D3B]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 border-t border-[#5A3418]/14 pt-3 text-xs sm:grid-cols-2">
+                          <div>
+                            <p className="font-mono text-[10.5px] uppercase text-[#5A3418]/75">
+                              What Actually Happened
+                            </p>
+                            <p className="mt-1 leading-relaxed text-[#2A1C12]">
+                              {intent.whatActuallyHappened}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="font-mono text-[10.5px] uppercase text-[#5A3418]/75">
+                              What Changed / Next
+                            </p>
+                            <p className="mt-1 leading-relaxed text-[#2A1C12]/80">
+                              {intent.whatChanged}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
 
                 <div className="space-y-4 lg:col-span-5">
@@ -1081,11 +1204,15 @@ export function InteractiveWorkbench({
                         onChange={(e) => setSelectedIntentionId(e.target.value)}
                         className="mt-1.5 w-full rounded-xl border border-[#5A3418]/25 bg-[#FBF4E2] px-3 py-2 text-xs text-[#2A1C12] focus:border-[#5A3418] focus:outline-none"
                       >
-                        {intentions.map((intent) => (
-                          <option key={intent.id} value={intent.id}>
-                            {intent.title}
-                          </option>
-                        ))}
+                        {intentions.length === 0 ? (
+                          <option value="">Create an intention above first</option>
+                        ) : (
+                          intentions.map((intent) => (
+                            <option key={intent.id} value={intent.id}>
+                              {intent.title}
+                            </option>
+                          ))
+                        )}
                       </select>
                     </div>
 
@@ -1292,21 +1419,23 @@ export function InteractiveWorkbench({
                 {filteredMemories.length === 0 ? (
                   <div className="rounded-2xl border border-[#5A3418]/18 bg-[#F4E9CF]/55 p-10 text-center space-y-3">
                     <p className="font-serif-editorial text-lg font-medium text-[#5A3418]">
-                      No matching memory records found
+                      {memories.length === 0 ? 'Your thought vault is empty' : 'No matching memory records found'}
                     </p>
                     <p className="text-xs text-[#2A1C12]/70">
-                      Clear your filter or capture a new thought to populate your Memory Control ledger.
+                      {memories.length === 0
+                        ? 'Fill in your first thought in Thought Capture to start lighting rooms in your Mindora house.'
+                        : 'Clear your filter or capture a new thought to populate your Memory Control ledger.'}
                     </p>
                     <button
                       type="button"
                       onClick={() => {
                         setSearchQuery('');
                         setControlCategory('all');
-                        if (memories.length === 0) handleResetDemo();
+                        if (memories.length === 0) onTabChange('capture');
                       }}
                       className="btn-atelier btn-atelier-cocoa !min-h-[38px] !px-4 !text-xs"
                     >
-                      {memories.length === 0 ? 'Restore Sample Memories' : 'Clear Search Filter'}
+                      {memories.length === 0 ? 'Go to Thought Capture' : 'Clear Search Filter'}
                     </button>
                   </div>
                 ) : (

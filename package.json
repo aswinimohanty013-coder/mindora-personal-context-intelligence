@@ -6,13 +6,13 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:client": "vite --port=3000 --host=0.0.0.0",
-    "dev:server": "tsx watch server/index.ts",
-    "start": "tsx server/index.ts --serve",
+    "dev:server": "tsx watch backend/index.ts",
+    "start": "tsx backend/index.ts --serve",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "node -e \"const fs = require('fs'); for (const p of ['dist', 'server.js']) fs.rmSync(p, { recursive: true, force: true });\"",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/contextEngine.test.ts src/lib/nocheMotion.test.ts src/lib/memoryHallMotion.test.ts src/lib/aerisDiveMath.test.ts src/lib/houseGrowth.test.ts server/server.test.ts"
+    "test": "tsx --test frontend/lib/contextEngine.test.ts frontend/lib/nocheMotion.test.ts frontend/lib/memoryHallMotion.test.ts frontend/lib/aerisDiveMath.test.ts frontend/lib/houseGrowth.test.ts frontend/lib/workbenchAuthState.test.tsx backend/backend.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

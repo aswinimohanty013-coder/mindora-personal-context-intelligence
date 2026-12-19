@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Home,
+  Lock,
   Maximize2,
   Pause,
   Play,
@@ -25,6 +26,9 @@ import { AerisDiveCanvas, AerisDiveHandle } from './AerisDiveCanvas';
 interface AerisDiveExperienceProps {
   mode: 'embedded' | 'fullscreen';
   houseExpansion: HouseExpansionState;
+  isAuthenticated?: boolean;
+  authSessionKey?: string;
+  onRequireAuth?: () => void;
   onQuickAddMemory: (content: string, category: MemoryCategory) => void;
   onRequestFullscreen?: () => void;
   onExitFullscreen?: () => void;
@@ -36,6 +40,9 @@ const RULER_TICKS = Array.from({ length: 25 }, (_, i) => i * 10);
 export function AerisDiveExperience({
   mode,
   houseExpansion,
+  isAuthenticated = false,
+  authSessionKey = 'guest',
+  onRequireAuth,
   onQuickAddMemory,
   onRequestFullscreen,
   onExitFullscreen,
@@ -159,8 +166,20 @@ export function AerisDiveExperience({
   const nextThumbUrl = getAerisImageUrl(nextIndex, 512);
   const captureWheel = mode === 'fullscreen' || wheelLocked;
 
+  // Empty thought fill-up box cleanly whenever user signs in / changes session
+  useEffect(() => {
+    setQuickText('');
+    setQuickOpen(false);
+    setQuickNotice('');
+  }, [authSessionKey]);
+
   const handleQuickSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthenticated) {
+      setQuickNotice('Sign in first — guests cannot save thoughts before signing in.');
+      onRequireAuth?.();
+      return;
+    }
     const trimmed = quickText.trim();
     if (trimmed.length < 4) return;
     onQuickAddMemory(trimmed, quickCategory);
@@ -311,20 +330,48 @@ export function AerisDiveExperience({
                   </button>
                 ))}
               </div>
+              {!isAuthenticated && (
+                <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-[#B85D3B]/35 bg-[#B85D3B]/10 px-2.5 py-1.5 text-[11px] text-[#5A3418]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="h-3 w-3 shrink-0" />
+                    <span>Sign in to save thoughts</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRequireAuth?.()}
+                    className="font-mono font-semibold underline underline-offset-2 cursor-pointer"
+                  >
+                    Sign in
+                  </button>
+                </div>
+              )}
               <textarea
                 rows={2}
                 autoFocus
                 value={quickText}
                 onChange={(e) => setQuickText(e.target.value)}
-                placeholder="Write a thought, goal, or decision..."
+                placeholder={
+                  isAuthenticated
+                    ? 'Write a thought, goal, or decision...'
+                    : 'Sign in first to fill & save a thought...'
+                }
                 className="w-full rounded-xl border border-[#5A3418]/20 bg-[#F4E9CF]/65 p-2.5 text-xs text-[#2A1C12] placeholder:text-[#2A1C12]/45 focus:border-[#5A3418] focus:outline-none"
               />
               <button
                 type="submit"
                 className="btn-atelier btn-atelier-cocoa mt-2 !min-h-[32px] !w-full !text-[11px]"
               >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Save &amp; Expand House</span>
+                {isAuthenticated ? (
+                  <>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Save &amp; Expand House</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>Sign in to Save Thought</span>
+                  </>
+                )}
               </button>
             </form>
           )}

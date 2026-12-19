@@ -145,6 +145,64 @@ export function securityHeadersMiddleware(
   next();
 }
 
+export function requestMetricsMiddleware(
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const startNs = process.hrtime.bigint();
+  const originalEnd = res.end.bind(res);
+  res.end = ((...args: Parameters<Response['end']>) => {
+    const elapsedMs = Math.max(0, Number(process.hrtime.bigint() - startNs) / 1_000_000);
+    if (!res.headersSent) {
+      res.setHeader('X-Response-Time', `${elapsedMs.toFixed(1)}ms`);
+    }
+    return originalEnd(...args);
+  }) as Response['end'];
+  next();
+}
+
+export function csrfOriginCheckMiddleware(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const originHeader = req.headers.origin;
+  if (!originHeader || typeof originHeader !== 'string') {
+    next();
+    return;
+  }
+  try {
+    const originHost = new URL(originHeader).hostname.toLowerCase();
+    const requestHostHeader =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim()
+        : typeof req.headers.host === 'string'
+          ? req.headers.host
+          : '';
+    const requestHostname = requestHostHeader.split(':')[0].toLowerCase();
+
+    const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1';
+    if (
+      requestHostname &&
+      originHost !== requestHostname &&
+      !(isLoopback(originHost) && isLoopback(requestHostname))
+    ) {
+      res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
+      return;
+    }
+  } catch {
+    res.status(403).json({ error: 'Malformed Origin header.' });
+    return;
+  }
+  next();
+}
+
 export class SlidingWindowRateLimiter {
   private readonly hits = new Map<string, number[]>();
   private readonly windowMs: number;

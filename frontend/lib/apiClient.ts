@@ -1,4 +1,4 @@
-import type { GroundedAiResponse } from '../../server/aiService';
+import type { GroundedAiResponse } from '../../backend/aiService';
 import type {
   CheckInEntry,
   IntentionRecord,
@@ -23,6 +23,14 @@ export interface SerializedLedgerPin {
   horizon: string;
   frameStyle: string;
   quantity: number;
+}
+
+export interface EnrolledPasskey {
+  id: string;
+  label: string;
+  counter: number;
+  transports: string[];
+  createdAt: string;
 }
 
 export interface ServerWorkspacePayload {
@@ -178,10 +186,55 @@ export const mindoraApi = {
     });
   },
 
-  resetWorkspace() {
+  resetWorkspace(seedSamples = false) {
     return requestJson<ServerWorkspacePayload>('/api/workspace/reset', {
       method: 'POST',
+      body: JSON.stringify({ seedSamples }),
     });
+  },
+
+  getMemories(params?: { category?: string; q?: string; limit?: number; offset?: number }) {
+    const sp = new URLSearchParams();
+    if (params?.category) sp.set('category', params.category);
+    if (params?.q) sp.set('q', params.q);
+    if (params?.limit !== undefined) sp.set('limit', String(params.limit));
+    if (params?.offset !== undefined) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    return requestJson<{
+      total: number;
+      limit: number;
+      offset: number;
+      memories: MemoryRecord[];
+    }>(`/api/memories${qs ? `?${qs}` : ''}`, { method: 'GET' });
+  },
+
+  getPasskeys() {
+    return requestJson<{ passkeys: EnrolledPasskey[] }>('/api/auth/passkeys', {
+      method: 'GET',
+    });
+  },
+
+  deletePasskey(id: string) {
+    return requestJson<{ deleted: boolean; id: string }>(
+      `/api/auth/passkeys/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  getHouseState() {
+    return requestJson<Record<string, unknown>>('/api/house', { method: 'GET' });
+  },
+
+  getAiHistory() {
+    return requestJson<{
+      history: Array<{
+        id: string;
+        question: string;
+        provider: string;
+        citedIds: string[];
+        createdAt: string;
+      }>;
+    }>('/api/ai/history', { method: 'GET' });
   },
 
   createMemory(content: string, category: MemoryCategory) {
@@ -219,6 +272,13 @@ export const mindoraApi = {
         method: 'PATCH',
         body: JSON.stringify({ status }),
       }
+    );
+  },
+
+  deleteIntention(id: string) {
+    return requestJson<{ deleted: boolean; id: string }>(
+      `/api/intentions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
     );
   },
 

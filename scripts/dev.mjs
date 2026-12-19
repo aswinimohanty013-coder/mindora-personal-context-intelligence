@@ -5,7 +5,7 @@ const root = process.cwd();
 const tsxCli = path.join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const viteBin = path.join(root, 'node_modules', 'vite', 'bin', 'vite.js');
 
-const backend = spawn(process.execPath, [tsxCli, 'watch', 'server/index.ts'], {
+const backend = spawn(process.execPath, [tsxCli, 'watch', 'backend/index.ts'], {
   stdio: 'inherit',
   env: { ...process.env, PORT: process.env.API_PORT || '3001' },
 });

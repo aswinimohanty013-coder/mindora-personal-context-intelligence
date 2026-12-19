@@ -12,6 +12,11 @@ import { FeaturesFanSection } from './components/sections/FeaturesFanSection';
 import { PrivacyAndAccessSection } from './components/sections/PrivacyAndAccessSection';
 import { MemoryFolio } from './data/memoryHall';
 import {
+  INITIAL_CHECKINS,
+  INITIAL_INTENTIONS,
+  INITIAL_MEMORIES,
+} from './data/mindoraBlueprint';
+import {
   AuthUser,
   mindoraApi,
   SerializedLedgerPin,
@@ -19,7 +24,7 @@ import {
 } from './lib/apiClient';
 import { extractStructuredCapture } from './lib/contextEngine';
 import { buildDynamicHallFolios, buildHouseExpansionState } from './lib/houseGrowth';
-import { loadInitialWorkbenchState, saveWorkbenchState } from './lib/workbenchStorage';
+import { clearWorkbenchState } from './lib/workbenchStorage';
 import {
   CheckInEntry,
   IntentionRecord,
@@ -35,14 +40,14 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  const initialData = useMemo(() => loadInitialWorkbenchState(), []);
-  const [memories, setMemories] = useState<MemoryRecord[]>(initialData.memories);
-  const [intentions, setIntentions] = useState<IntentionRecord[]>(initialData.intentions);
-  const [checkIns, setCheckIns] = useState<CheckInEntry[]>(initialData.checkIns);
+  // Guests see read-only sample preview and cannot save thoughts before sign-in
+  const [memories, setMemories] = useState<MemoryRecord[]>(INITIAL_MEMORIES);
+  const [intentions, setIntentions] = useState<IntentionRecord[]>(INITIAL_INTENTIONS);
+  const [checkIns, setCheckIns] = useState<CheckInEntry[]>(INITIAL_CHECKINS);
 
   useEffect(() => {
-    saveWorkbenchState(memories, intentions, checkIns);
-  }, [memories, intentions, checkIns]);
+    clearWorkbenchState();
+  }, []);
 
   const houseExpansion = useMemo(
     () => buildHouseExpansionState(memories, intentions, checkIns),
@@ -56,18 +61,20 @@ export default function App() {
 
   const handleQuickAddMemory = useCallback(
     (content: string, category: MemoryCategory) => {
+      if (!currentUser) {
+        setAuthModalOpen(true);
+        return;
+      }
       const today = new Date().toISOString().slice(0, 10);
       const created = extractStructuredCapture(content, category, intentions, today);
       setMemories((prev) => [created, ...prev]);
 
-      if (currentUser) {
-        void mindoraApi.createMemory(content, category).then((res) => {
-          if (res.ok && res.data?.memory) {
-            const srvMem = res.data.memory;
-            setMemories((prev) => prev.map((m) => (m.id === created.id ? srvMem : m)));
-          }
-        });
-      }
+      void mindoraApi.createMemory(content, category).then((res) => {
+        if (res.ok && res.data?.memory) {
+          const srvMem = res.data.memory;
+          setMemories((prev) => prev.map((m) => (m.id === created.id ? srvMem : m)));
+        }
+      });
     },
     [intentions, currentUser]
   );
@@ -154,6 +161,9 @@ export default function App() {
           );
           setLedgerItems(mappedPins);
         }
+      } else {
+        lastSyncedLedgerRef.current = JSON.stringify([]);
+        setLedgerItems([]);
       }
     },
     []
@@ -337,6 +347,9 @@ export default function App() {
           <AerisDiveExperience
             mode="embedded"
             houseExpansion={houseExpansion}
+            isAuthenticated={Boolean(currentUser)}
+            authSessionKey={currentUser?.id ?? 'guest'}
+            onRequireAuth={() => setAuthModalOpen(true)}
             onQuickAddMemory={handleQuickAddMemory}
             onRequestFullscreen={() => setAerisFullscreen(true)}
             onJumpWorkbench={handleJumpWorkbench}
@@ -354,6 +367,8 @@ export default function App() {
           checkIns={checkIns}
           setCheckIns={setCheckIns}
           isAuthenticated={Boolean(currentUser)}
+          authSessionKey={currentUser?.id ?? 'guest'}
+          onRequireAuth={() => setAuthModalOpen(true)}
         />
         <PrivacyAndAccessSection />
       </main>
@@ -396,6 +411,9 @@ export default function App() {
         <AerisDiveExperience
           mode="fullscreen"
           houseExpansion={houseExpansion}
+          isAuthenticated={Boolean(currentUser)}
+          authSessionKey={currentUser?.id ?? 'guest'}
+          onRequireAuth={() => setAuthModalOpen(true)}
           onQuickAddMemory={handleQuickAddMemory}
           onExitFullscreen={() => setAerisFullscreen(false)}
           onJumpWorkbench={handleJumpWorkbench}
@@ -414,7 +432,31 @@ export default function App() {
           applyWorkspacePayload(workspace);
         }}
         onUserUpdated={(user) => setCurrentUser(user)}
-        onSignedOut={() => setCurrentUser(null)}
+        onWorkspaceCleared={(workspace) => applyWorkspacePayload(workspace)}
+        onSignedOut={() => {
+          setCurrentUser(null);
+          setMemories(INITIAL_MEMORIES);
+          setIntentions(INITIAL_INTENTIONS);
+          setCheckIns(INITIAL_CHECKINS);
+          const fallbackFolios = buildDynamicHallFolios(
+            INITIAL_MEMORIES,
+            INITIAL_INTENTIONS,
+            INITIAL_CHECKINS
+          );
+          setLedgerItems(
+            fallbackFolios[0]
+              ? [
+                  {
+                    folio: fallbackFolios[0],
+                    lens: 'Remembered Facts',
+                    horizon: '30 Days',
+                    frameStyle: 'Brass Mat',
+                    quantity: 1,
+                  },
+                ]
+              : []
+          );
+        }}
       />
     </div>
   );

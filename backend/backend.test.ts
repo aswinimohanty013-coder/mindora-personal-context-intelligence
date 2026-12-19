@@ -48,10 +48,27 @@ test('health check, auth guards, registration, login, and logout lifecycle', asy
     const health = (await healthRes.json()) as { ok: boolean; db: string };
     assert.equal(health.ok, true);
     assert.equal(health.db, 'sqlite-wal');
+    assert.ok(healthRes.headers.get('x-response-time'));
 
     // 2. Protected routes reject unauthenticated calls
-    const unauthWs = await fetch(`${srv.baseUrl}/api/workspace`);
-    assert.equal(unauthWs.status, 401);
+    for (const guardPath of [
+      '/api/workspace',
+      '/api/memories',
+      '/api/house',
+      '/api/ai/history',
+      '/api/auth/sessions',
+      '/api/auth/passkeys',
+    ]) {
+      const r = await fetch(`${srv.baseUrl}${guardPath}`);
+      assert.equal(r.status, 401, `${guardPath} must require auth`);
+    }
+
+    const unauthSave = await fetch(`${srv.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Unsaved guest thought', category: 'thought' }),
+    });
+    assert.equal(unauthSave.status, 401);
 
     const unauthMe = await fetch(`${srv.baseUrl}/api/auth/me`);
     assert.equal(unauthMe.status, 200);
@@ -83,12 +100,19 @@ test('health check, auth guards, registration, login, and logout lifecycle', asy
     assert.ok(cookie1.startsWith('mindora_sid='));
     const regBody = (await regRes.json()) as {
       user: { email: string; name: string };
-      workspace: { memories: unknown[]; intentions: unknown[] };
+      workspace: {
+        memories: unknown[];
+        intentions: unknown[];
+        checkIns: unknown[];
+        ledgerPins: unknown[];
+      };
     };
     assert.equal(regBody.user.email, 'clara@mindora.app');
     assert.equal(regBody.user.name, 'Clara Vance');
-    assert.ok(regBody.workspace.memories.length >= 4);
-    assert.ok(regBody.workspace.intentions.length >= 3);
+    assert.equal(regBody.workspace.memories.length, 0);
+    assert.equal(regBody.workspace.intentions.length, 0);
+    assert.equal(regBody.workspace.checkIns.length, 0);
+    assert.equal(regBody.workspace.ledgerPins.length, 0);
 
     // 5. Duplicate registration returns 409
     const dupRes = await fetch(`${srv.baseUrl}/api/auth/register`, {
@@ -549,6 +573,169 @@ test('WebAuthn passkey registration, replay rejection, cryptographic login, and 
       }),
     });
     assert.equal(replayVerify.status, 401);
+
+    // List and delete passkey
+    const loginCookie = extractCookie(loginVerifyRes.headers.get('set-cookie'));
+    const pkListRes = await fetch(`${srv.baseUrl}/api/auth/passkeys`, {
+      headers: { Cookie: loginCookie },
+    });
+    assert.equal(pkListRes.status, 200);
+    const pkList = (await pkListRes.json()) as { passkeys: Array<{ id: string; label: string }> };
+    assert.equal(pkList.passkeys.length, 1);
+    assert.equal(pkList.passkeys[0]?.label, 'Test Security Key');
+
+    const delPk = await fetch(`${srv.baseUrl}/api/auth/passkeys/${pkList.passkeys[0]!.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: loginCookie },
+    });
+    assert.equal(delPk.status, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('CSRF origin guard, filtered memories, house growth API, profile rotation, session revocation, and account erasure', async () => {
+  const srv = await startTestServer();
+  try {
+    // CSRF cross-origin block on unsafe POST
+    const csrfBlocked = await fetch(`${srv.baseUrl}/api/waitlist`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://malicious.example',
+        Host: new URL(srv.baseUrl).host,
+      },
+      body: JSON.stringify({ email: 'victim@mindora.app' }),
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    const reg = await fetch(`${srv.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'architect@mindora.app',
+        password: 'InitialPassword#1',
+        name: 'Avery Architectural',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    const cookie1 = extractCookie(reg.headers.get('set-cookie'));
+
+    // Create sample memories & intention
+    await fetch(`${srv.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ content: 'Adopt SQLite WAL mode for local reliability.', category: 'decision' }),
+    });
+    await fetch(`${srv.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ content: 'Sketch conservatory skylight before noon.', category: 'thought' }),
+    });
+
+    const filteredRes = await fetch(
+      `${srv.baseUrl}/api/memories?category=decision&q=SQLite&limit=10`,
+      { headers: { Cookie: cookie1 } }
+    );
+    assert.equal(filteredRes.status, 200);
+    const filtered = (await filteredRes.json()) as { total: number; memories: Array<{ category: string }> };
+    assert.equal(filtered.total, 1);
+    assert.equal(filtered.memories[0]?.category, 'decision');
+
+    const intRes = await fetch(`${srv.baseUrl}/api/intentions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ title: 'Publish Mindora Architecture Notes', targetWindow: 'May' }),
+    });
+    assert.equal(intRes.status, 201);
+    const intObj = (await intRes.json()) as { intention: { id: string } };
+
+    const patchInt = await fetch(`${srv.baseUrl}/api/intentions/${intObj.intention.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ title: 'Publish Final Mindora Notes', status: 'completed' }),
+    });
+    assert.equal(patchInt.status, 200);
+    const patchedInt = (await patchInt.json()) as { intention: { title: string; status: string } };
+    assert.equal(patchedInt.intention.title, 'Publish Final Mindora Notes');
+    assert.equal(patchedInt.intention.status, 'completed');
+
+    // House API + AI history
+    const houseRes = await fetch(`${srv.baseUrl}/api/house`, { headers: { Cookie: cookie1 } });
+    assert.equal(houseRes.status, 200);
+    const house = (await houseRes.json()) as { litRooms: number; rooms: unknown[] };
+    assert.equal(house.litRooms, 3);
+    assert.equal(house.rooms.length, 33);
+
+    await fetch(`${srv.baseUrl}/api/ai/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ question: 'Why SQLite WAL?' }),
+    });
+    const histRes = await fetch(`${srv.baseUrl}/api/ai/history`, { headers: { Cookie: cookie1 } });
+    assert.equal(histRes.status, 200);
+    const hist = (await histRes.json()) as { history: Array<{ question: string }> };
+    assert.equal(hist.history[0]?.question, 'Why SQLite WAL?');
+
+    // Delete intention atomically
+    const delInt = await fetch(`${srv.baseUrl}/api/intentions/${intObj.intention.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie1 },
+    });
+    assert.equal(delInt.status, 200);
+
+    // Seed samples then reset cleanly empty
+    const seedRes = await fetch(`${srv.baseUrl}/api/workspace/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ seedSamples: true }),
+    });
+    assert.equal(seedRes.status, 200);
+    const seeded = (await seedRes.json()) as { memories: unknown[] };
+    assert.ok(seeded.memories.length >= 4);
+
+    const clearRes = await fetch(`${srv.baseUrl}/api/workspace/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ seedSamples: false }),
+    });
+    const cleared = (await clearRes.json()) as { memories: unknown[] };
+    assert.equal(cleared.memories.length, 0);
+
+    // Update profile & password (rotates session)
+    const profRes = await fetch(`${srv.baseUrl}/api/auth/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({
+        name: 'Avery Updated',
+        currentPassword: 'InitialPassword#1',
+        newPassword: 'UpdatedPassword#2',
+      }),
+    });
+    assert.equal(profRes.status, 200);
+    const cookie2 = extractCookie(profRes.headers.get('set-cookie'));
+    assert.ok(cookie2 && cookie2 !== cookie1);
+
+    // Old session revoked
+    const oldCheck = await fetch(`${srv.baseUrl}/api/workspace`, { headers: { Cookie: cookie1 } });
+    assert.equal(oldCheck.status, 401);
+
+    // Active sessions list & account erasure
+    const sessRes = await fetch(`${srv.baseUrl}/api/auth/sessions`, { headers: { Cookie: cookie2 } });
+    assert.equal(sessRes.status, 200);
+    const sess = (await sessRes.json()) as { sessions: Array<{ current: boolean }> };
+    assert.equal(sess.sessions.length, 1);
+    assert.equal(sess.sessions[0]?.current, true);
+
+    const delAcct = await fetch(`${srv.baseUrl}/api/auth/account`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie2 },
+      body: JSON.stringify({ password: 'UpdatedPassword#2' }),
+    });
+    assert.equal(delAcct.status, 200);
+
+    const afterErase = await fetch(`${srv.baseUrl}/api/workspace`, { headers: { Cookie: cookie2 } });
+    assert.equal(afterErase.status, 401);
   } finally {
     await srv.close();
   }

@@ -1,11 +1,11 @@
-import { validateWaitlistEmail } from '../src/lib/contextEngine.ts';
+import { validateWaitlistEmail } from '../frontend/lib/contextEngine.ts';
 import type {
   CheckInEntry,
   IntentionRecord,
   IntentionStatus,
   MemoryCategory,
   MemoryRecord,
-} from '../src/types/mindora.ts';
+} from '../frontend/types/mindora.ts';
 
 export type ValidationResult<T> =
   | { ok: true; value: T }
@@ -124,17 +124,86 @@ export function validateIntentionCreate(raw: unknown): ValidationResult<{
 }
 
 export function validateIntentionPatch(raw: unknown): ValidationResult<{
-  status: IntentionStatus;
+  status?: IntentionStatus;
+  title?: string;
+  targetWindow?: string;
 }> {
   if (!raw || typeof raw !== 'object') {
     return { ok: false, error: 'Invalid request body.' };
   }
   const obj = raw as Record<string, unknown>;
-  const status = obj.status as IntentionStatus;
-  if (!INTENTION_STATUSES.has(status)) {
-    return { ok: false, error: 'Invalid intention status.' };
+  const out: {
+    status?: IntentionStatus;
+    title?: string;
+    targetWindow?: string;
+  } = {};
+
+  if (obj.status !== undefined) {
+    const status = obj.status as IntentionStatus;
+    if (!INTENTION_STATUSES.has(status)) {
+      return { ok: false, error: 'Invalid intention status.' };
+    }
+    out.status = status;
   }
-  return { ok: true, value: { status } };
+
+  if (obj.title !== undefined) {
+    if (typeof obj.title !== 'string' || obj.title.trim().length < 5 || obj.title.trim().length > 300) {
+      return { ok: false, error: 'Intention title must be 5 to 300 characters.' };
+    }
+    out.title = obj.title.trim();
+  }
+
+  if (obj.targetWindow !== undefined) {
+    if (typeof obj.targetWindow !== 'string' || !obj.targetWindow.trim()) {
+      return { ok: false, error: 'Target window cannot be empty.' };
+    }
+    out.targetWindow = obj.targetWindow.trim().slice(0, 80);
+  }
+
+  if (!out.status && !out.title && !out.targetWindow) {
+    return { ok: false, error: 'Provide status, title, or targetWindow to update.' };
+  }
+
+  return { ok: true, value: out };
+}
+
+export function validateProfilePatch(raw: unknown): ValidationResult<{
+  name?: string;
+  currentPassword?: string;
+  newPassword?: string;
+}> {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Invalid request body.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: {
+    name?: string;
+    currentPassword?: string;
+    newPassword?: string;
+  } = {};
+
+  if (obj.name !== undefined) {
+    if (typeof obj.name !== 'string' || !obj.name.trim() || obj.name.trim().length > 80) {
+      return { ok: false, error: 'Display name must be between 1 and 80 characters.' };
+    }
+    out.name = obj.name.trim();
+  }
+
+  if (obj.newPassword !== undefined) {
+    const pw = validatePasswordInput(obj.newPassword);
+    if (!pw.ok) return { ok: false, error: pw.error };
+    if (typeof obj.currentPassword !== 'string' || !obj.currentPassword) {
+      return { ok: false, error: 'Current password is required to set a new password.' };
+    }
+    out.currentPassword = obj.currentPassword;
+    out.newPassword = pw.value;
+  }
+
+  if (!out.name && !out.newPassword) {
+    return { ok: false, error: 'No profile fields provided to update.' };
+  }
+
+  return { ok: true, value: out };
 }
 
 export function validateCheckInCreate(raw: unknown): ValidationResult<{
